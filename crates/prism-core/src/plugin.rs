@@ -10,6 +10,8 @@ use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
 use url::{Host, Url};
 
 mod dispatch;
+pub mod catalog;
+pub mod idm;
 pub use dispatch::{Reply, CallError, ErrorCode};
 #[cfg(test)] mod supervisor;
 pub const PROTOCOL_VERSION: u32 = 1;
