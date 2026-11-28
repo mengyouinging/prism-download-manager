@@ -1,0 +1,3 @@
+PASS: YAML parsed (BaseLoader); both matrix lanes present.
+PASS: Node syntax check; synthetic Git fixture wiring, idempotence, missing-anchor no-write.
+NOT RUN: Rust compilation/tests, Windows CI, installer generation, desktop/browser/cloud tests.
