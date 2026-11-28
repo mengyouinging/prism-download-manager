@@ -1,0 +1,5 @@
+PASS: Node 22.16.0 broker policy test; JS syntax; YAML parse; ACL wiring anchor/idempotence fixture.
+PASS: cloud actual worker mock JSON-lines test and adapter transport test (in cloud package).
+SKIPPED: Windows denial test (Linux).
+NOT RUN: Windows PowerShell/C# compilation; Rust compilation; AppContainer execution;
+          real file/IPC ACL denial, actual TCP denial, Job limits, cross-repo IPC test.
