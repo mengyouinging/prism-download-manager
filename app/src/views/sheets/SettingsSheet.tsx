@@ -1,4 +1,5 @@
 import { checkForUpdates } from "../UpdateBanner";
+import { PluginSettings, IdmMigration } from "./PluginSettings";
 import { BrowserConnect, useExtensionStatus } from "../BrowserConnect";
 import { type ReactNode, type RefObject, useEffect, useRef, useState } from "react";
 import { ListField, NumberField, RateField, Row, Segmented, Select, Slider, Switch, TextField } from "../../components/Controls";
@@ -28,6 +29,7 @@ export const SECTIONS: { id: string; label: string; icon: IconName; group?: bool
   { id: "capture", label: tk("File types & capture"), icon: "filter", group: true },
   { id: "categories", label: tk("Categories"), icon: "all" },
   { id: "browser", label: tk("Browser integration"), icon: "browser" },
+  { id: "plugins", label: tk("Plugins"), icon: "options" },
   { id: "video", label: tk("Video & streams"), icon: "video" },
   { id: "models", label: tk("AI models"), icon: "model" },
   { id: "scheduler", label: tk("Scheduler"), icon: "scheduler" },
@@ -407,7 +409,9 @@ function SectionBody({ id, s }: { id: string; s: Settings }) {
     case "categories":
       return <Categories />;
     case "browser":
-      return <BrowserIntegration />;
+      return <><BrowserIntegration /><IdmMigration /></>;
+    case "plugins":
+      return <PluginSettings />;
     case "video":
       return <Video s={s} />;
     case "models":
