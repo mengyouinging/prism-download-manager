@@ -1,0 +1,57 @@
+name: Prism cloud stage 3b integration
+on:
+  push:
+    branches: [feat/plugin-framework-cloud-v1]
+    paths:
+      - '.github/workflows/plugin-cloud-stage3b.yml'
+      - 'crates/prism-core/tests/cloud_worker_stage3b.rs'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cloud-ipc:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: mengyouinging/prism-cloud-plugins
+          ref: main
+          path: cloud-stage3b
+          persist-credentials: false
+      - name: Verify cloud source identity
+        shell: pwsh
+        run: |
+          $expected=@{
+            'src/adapter.mjs'='73384aff4bbab390eec4f28367490dc7306353fd27c9b006e248ce5136997531'
+            'src/worker.mjs'='f7194d8ba311b905b4c0f77f7642a15165bffa711ab65f0e211f5684eb6fde62'
+            'scripts/package.py'='7ba4e08021a5bed59b3d257b4d0152ef16b8f90f992d9a2b8521da21683a0184'
+          }
+          foreach($item in $expected.GetEnumerator()){
+            $actual=(Get-FileHash ("cloud-stage3b/"+$item.Key) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if($actual -ne $item.Value){throw "Unexpected cloud source bytes: $($item.Key). Push stage 3b to main first."}
+          }
+          $revision=(git -C cloud-stage3b rev-parse HEAD).Trim()
+          if($LASTEXITCODE -ne 0){throw 'Cannot determine cloud revision'}
+          Write-Host "cloud_revision=$revision"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test and package cloud candidate
+        working-directory: cloud-stage3b
+        shell: pwsh
+        run: |
+          npm test
+          if($LASTEXITCODE -ne 0){throw 'Cloud tests failed'}
+          python scripts/package.py
+          if($LASTEXITCODE -ne 0){throw 'Cloud candidate packaging failed'}
+      - name: Real worker and Prism IPC fixture
+        shell: pwsh
+        run: |
+          $env:PRISM_CLOUD_ROOT=(Resolve-Path cloud-stage3b).Path
+          cargo test --locked -p prism-core --test cloud_worker_stage3b -- --ignored --nocapture
+          if($LASTEXITCODE -ne 0){throw 'Cloud IPC integration failed'}
