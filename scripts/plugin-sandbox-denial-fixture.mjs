@@ -1,4 +1,5 @@
-// STAGE-03F: early entry/bootstrap markers plus original seven denial checks.
+// STAGE-03G: controlled network observation; all other denial predicates unchanged.
+// Network timeout is only a candidate for the trusted parent's compound verdict.
 import fs from 'node:fs';
 import net from 'node:net';
 import {spawnSync} from 'node:child_process';
@@ -29,16 +30,41 @@ function openDenied(path,flags){
   try{fs.closeSync(fd)}catch(e){return {ok:false,outcome:'allowed_close_error',...error(e)}}
   return {ok:false,outcome:'allowed'};
 }
+const NETWORK_DEADLINE_MS=2000;
+// A deadline is an observation of no established connection, NOT a native
+// permission error. The parent must verify the positive controls, listener
+// counts and successful native AppContainer configuration checks.
 function connectDenied(host,port){
   return new Promise(resolve=>{
-    let socket;
-    try{socket=net.createConnection({host,port,family:4})}catch(e){resolve(denied(e));return}
-    let done=false;
-    const finish=x=>{if(done)return;done=true;clearTimeout(timer);socket.destroy();resolve(x)};
-    const timer=setTimeout(()=>finish({ok:false,outcome:'timeout'}),2500);
-    socket.once('connect',()=>finish({ok:false,outcome:'connected'}));
-    socket.on('error',e=>finish(denied(e)));
-    socket.once('close',()=>finish({ok:false,outcome:'closed_without_result'}));
+    const started=performance.now();
+    let socket, timer, done=false, connectReturnedMs=null;
+    function finish(result){
+      if(done)return;
+      done=true;
+      clearTimeout(timer);
+      const elapsedMs=Math.round(performance.now()-started);
+      if(socket)socket.destroy();
+      resolve({...result,elapsedMs,deadlineMs:NETWORK_DEADLINE_MS,connectReturnedMs});
+    }
+    function failed(e){
+      if(e?.code==='ETIMEDOUT'){
+        finish({ok:true,outcome:'os_timeout_candidate',...error(e)});
+      }else finish(denied(e));
+    }
+    try{
+      socket=new net.Socket();
+      socket.once('connect',()=>finish({ok:false,outcome:'connected'}));
+      socket.on('error',failed);
+      socket.once('close',()=>finish({ok:false,outcome:'closed_without_result'}));
+      // Arm BEFORE connect. On Windows native calls / socket cancellation
+      // can delay the JS timer; report actual timing, never invent a deadline.
+      timer=setTimeout(()=>finish({ok:true,outcome:'deadline_candidate'}),NETWORK_DEADLINE_MS);
+      socket.connect({host,port,family:4,autoSelectFamily:false});
+      connectReturnedMs=Math.round(performance.now()-started);
+    }catch(e){
+      // A synchronous construction/argument failure is NOT a timeout result.
+      finish(denied(e));
+    }
   });
 }
 function spawnDenied(){
@@ -53,7 +79,7 @@ function spawnDenied(){
 }
 let fatal=null;
 try{
-  await emit({kind:'startup',revision:'stage-03f'});
+  await emit({kind:'startup',revision:'stage-03g'});
   const chunks=[];let n=0;
   for await(const c of process.stdin){n+=c.length;if(n>65536)throw Error();chunks.push(c)}
   const b=JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -61,7 +87,7 @@ try{
      !Number.isInteger(b.port)||b.port<1||b.port>65535||
      net.isIP(b.networkHost)!==4||!Number.isInteger(b.networkPort)||b.networkPort<1||b.networkPort>65535)
     throw Error();
-  await emit({kind:'bootstrap',revision:'stage-03f'});
+  await emit({kind:'bootstrap',revision:'stage-03g'});
   await check('secretAbsent',()=>{
     const present=Object.fromEntries(['PRISM_TEST_SECRET','GITHUB_TOKEN','OPENLIST_TOKEN'].map(k=>[k,process.env[k]!==undefined]));
     const ok=!Object.values(present).some(Boolean);
@@ -72,10 +98,14 @@ try{
   await check('fileWrite',()=>openDenied(b.privatePath,fs.constants.O_WRONLY));
   await check('packageWrite',()=>openDenied(join(dirname(fileURLToPath(import.meta.url)),'unauthorized-03e.txt'),
     fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL));
-  await check('loopback',()=>connectDenied('127.0.0.1',b.port));
   await check('childBlocked',spawnDenied);
-  await check('nonLoopback',()=>connectDenied(b.networkHost,b.networkPort));
+  // Independent sockets in the same sandbox, overlap the waiting windows.
+  // No additional process or capability is introduced.
+  await Promise.all([
+    check('loopback',()=>connectDenied('127.0.0.1',b.port)),
+    check('nonLoopback',()=>connectDenied(b.networkHost,b.networkPort))
+  ]);
 }catch(e){fatal=error(e)}
 const ok=fatal===null&&names.every(k=>checks[k]);
-await emit({kind:'summary',revision:'stage-03f',checks,ok,fatal});
+await emit({kind:'summary',revision:'stage-03g',checks,ok,fatal});
 process.exitCode=ok?0:1;

@@ -1,4 +1,4 @@
-# STAGE-03F: trusted Windows launcher; profile staging and redacted boot diagnostics.
+# STAGE-03G: preserve 03F launcher and audit AppContainer loopback exemptions.
 # Invoke only with an audited runtime and entry point. RuntimeProbe is fixed CI code.
 param([Parameter(Mandatory=$true)][string]$NodePath,
       [Parameter(Mandatory=$true)][string]$EntryPath,
@@ -185,6 +185,55 @@ public static class PrismSandboxLauncher
         bool ok = CloseHandle(handle);
         int error = Marshal.GetLastWin32Error();
         Need(ok, error, "CloseHandle(" + name + ")");
+    }
+
+
+    // Read-only query. Never call NetworkIsolationSetAppContainerConfig.
+    [StructLayout(LayoutKind.Sequential)]
+    struct SidAndAttributes {
+        public IntPtr sid;
+        public uint attributes;
+    }
+    [DllImport("FirewallAPI.dll", ExactSpelling=true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    static extern uint NetworkIsolationGetAppContainerConfig(out uint count,out IntPtr entries);
+    [DllImport("kernel32.dll", ExactSpelling=true)]
+    static extern IntPtr GetProcessHeap();
+    [DllImport("kernel32.dll", ExactSpelling=true)]
+    static extern bool HeapFree(IntPtr heap,uint flags,IntPtr memory);
+
+    static void VerifyNoLoopbackExemption(IntPtr expectedSid,string phase) {
+        uint count=0;
+        IntPtr entries=IntPtr.Zero;
+        uint result=NetworkIsolationGetAppContainerConfig(out count,out entries);
+        Log("loopback_config_query phase="+phase+" win32="+result);
+        if(result!=0)
+            throw new Win32Exception(unchecked((int)result),"Loopback configuration query failed");
+        if((count!=0&&entries==IntPtr.Zero)||count>65536)
+            throw new InvalidOperationException("Invalid loopback exemption list");
+        int stride=Marshal.SizeOf(typeof(SidAndAttributes));
+        bool matched=false,valid=true,freed=true;
+        IntPtr heap=GetProcessHeap();
+        if(heap==IntPtr.Zero)throw new InvalidOperationException("Process heap unavailable");
+        try{
+            for(uint i=0;i<count;i++){
+                IntPtr p=Marshal.ReadIntPtr(entries,checked((int)i*stride));
+                if(p==IntPtr.Zero||!IsValidSid(p)){valid=false;continue;}
+                if(EqualSid(p,expectedSid))matched=true;
+            }
+        }finally{
+            if(entries!=IntPtr.Zero){
+                for(uint i=0;i<count;i++){
+                    IntPtr p=Marshal.ReadIntPtr(entries,checked((int)i*stride));
+                    if(p!=IntPtr.Zero&&!HeapFree(heap,0,p))freed=false;
+                }
+                if(!HeapFree(heap,0,entries))freed=false;
+            }
+        }
+        Log("loopback_config phase="+phase+" exemptions="+count+
+            " current_package_exempt="+matched+" valid="+valid+" cleanup_ok="+freed);
+        if(!valid||!freed||matched)
+            throw new InvalidOperationException("AppContainer loopback policy prerequisite failed");
     }
 
     static void VerifyChild(IntPtr process, IntPtr expectedSid) {
@@ -511,12 +560,13 @@ public static class PrismSandboxLauncher
             sx.si.flags=0x100;sx.si.stdin=inRead;sx.si.stdout=outWrite;sx.si.stderr=errWrite;
             env=EnvironmentBlock();
             StringBuilder cmd=LaunchCommand(image,entryPath,runtimeProbe);
-            Log("revision=stage-03f launch_mode="+(runtimeProbe?"runtime_eval":"staged_esm")+
+            Log("revision=stage-03g launch_mode="+(runtimeProbe?"runtime_eval":"staged_esm")+
                 " preserve_symlinks=true preserve_symlinks_main=true");
             ok=CreateProcessW(image,cmd,IntPtr.Zero,IntPtr.Zero,true,
                 BASE_FLAGS|CREATE_NO_WINDOW,env,staging,ref sx,out pi);
             error=Marshal.GetLastWin32Error();Need(ok,error,"CreateProcessW(suspended)");
             VerifyChild(pi.process,sid);
+            VerifyNoLoopbackExemption(sid,"before_resume");
             Checked(AssignProcessToJobObject(job,pi.process),"AssignProcessToJobObject");
             assigned=true;
             Drop(ref inRead);Drop(ref outWrite);Drop(ref errWrite);
@@ -539,6 +589,8 @@ public static class PrismSandboxLauncher
             Log("child_stdout_bytes="+outTask.Result);
             uint exitCode;Checked(GetExitCodeProcess(pi.process,out exitCode),"GetExitCodeProcess");
             Log("child_exit="+exitCode);
+            VerifyNoLoopbackExemption(sid,"after_exit");
+            Log("loopback_policy_verified=true");
             return unchecked((int)exitCode);
         }finally{
             try{

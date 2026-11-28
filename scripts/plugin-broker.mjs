@@ -178,14 +178,14 @@ export function makeBroker(boot,request=localPost){
   return {publicBoot,call};
 }
 
-export function launchSandbox({node=process.execPath,entry,adapter='',seconds=90,runtimeProbe=false}){
+export function launchSandbox({node=process.execPath,entry,adapter='',seconds=90,runtimeProbe=false,captureDiagnostics=false}){
   if(process.platform!=='win32')fail();
   const systemRoot=process.env.SystemRoot;
   if(!systemRoot)fail();
   const powershell=join(systemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
   return spawn(powershell,['-NoProfile','-NonInteractive','-File',join(here,'plugin-sandbox-launch.ps1'),
     '-NodePath',resolve(node),'-EntryPath',resolve(entry),...(adapter?['-AdapterPath',resolve(adapter)]:[]),
-    '-Seconds',String(seconds),...(runtimeProbe?['-RuntimeProbe']:[])],{windowsHide:true,stdio:['pipe','pipe','inherit'],
+    '-Seconds',String(seconds),...(runtimeProbe?['-RuntimeProbe']:[])],{windowsHide:true,stdio:['pipe','pipe',captureDiagnostics?'pipe':'inherit'],
     env:{SystemRoot:systemRoot,LOCALAPPDATA:process.env.LOCALAPPDATA??'',TEMP:process.env.TEMP??'',TMP:process.env.TMP??''}});
 }
 export async function* boundedLines(stream,max=64*1024){

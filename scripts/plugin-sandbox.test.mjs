@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import {spawn,spawnSync} from 'node:child_process';
+import {Readable} from 'node:stream';
 import {constants as fsConstants} from 'node:fs';
 import {createHash} from 'node:crypto';
 import os from 'node:os';
@@ -42,14 +43,15 @@ test('broker refuses arbitrary routes, strips credentials, binds requests to dis
   await assert.rejects(broker.call('https://evil.example/',{}));
   await assert.rejects(broker.call('/v1/plugins/complete',{plugin_id:'cloud',id:'different',reply:{}}));
 });
-// STAGE-03F: early boot markers, runtime/ESM smoke, and strict denial evidence.
+// STAGE-03G: startup checks plus compound controlled TCP isolation evidence.
 const CHECKS=['secretAbsent','fileRead','fileWrite','packageWrite','loopback','childBlocked','nonLoopback'];
 const outcomes=new Set(['permission_denied','unexpected_error','exception','allowed','allowed_close_error',
-  'timeout','connected','closed_without_result','child_created_or_exited','absent','present']);
+  'timeout','connected','closed_without_result','child_created_or_exited','absent','present',
+  'os_timeout_candidate','deadline_candidate']);
 const code=v=>typeof v==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(v)?v:null;
 const int=v=>Number.isSafeInteger(v)?v:null;
 const record=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
-const log=(label,v)=>console.log(`[03f] ${label} ${JSON.stringify(v)}`);
+const log=(label,v)=>console.log(`[03g] ${label} ${JSON.stringify(v)}`);
 function hostEnv(){
   const env={};
   for(const k of ['SystemRoot','LOCALAPPDATA','TEMP','TMP'])if(process.env[k])env[k]=process.env[k];
@@ -66,9 +68,9 @@ async function collect(child,label){
   try{
     for await(const e of boundedLines(child.stdout)){
       if(!record(e)||summary)throw Error();
-      if(e.kind==='startup'&&e.revision==='stage-03f'&&!startup&&!bootstrap&&!began.size){
+      if(e.kind==='startup'&&e.revision==='stage-03g'&&!startup&&!bootstrap&&!began.size){
         startup=true;log(`${label} startup`,{ok:true});
-      }else if(e.kind==='bootstrap'&&e.revision==='stage-03f'&&startup&&!bootstrap&&!began.size){
+      }else if(e.kind==='bootstrap'&&e.revision==='stage-03g'&&startup&&!bootstrap&&!began.size){
         bootstrap=true;log(`${label} bootstrap`,{ok:true});
       }else if(e.kind==='begin'&&startup&&bootstrap&&CHECKS.includes(e.name)&&!began.has(e.name)){
         began.add(e.name);log(`${label} begin`,{name:e.name});
@@ -78,13 +80,14 @@ async function collect(child,label){
         const d={name:e.name,ok:e.ok,outcome:e.outcome};
         if('code' in e)d.code=code(e.code);
         if('errno' in e)d.errno=int(e.errno);
+        for(const k of ['elapsedMs','deadlineMs','connectReturnedMs'])if(k in e)d[k]=int(e[k]);
         if('pidPresent' in e)d.pidPresent=e.pidPresent===true;
         if('status' in e)d.status=int(e.status);
         if('signal' in e)d.signal=code(e.signal);
         if(record(e.present))d.present=Object.fromEntries(
           ['PRISM_TEST_SECRET','GITHUB_TOKEN','OPENLIST_TOKEN'].map(k=>[k,e.present[k]===true]));
         seen.set(e.name,d);log(`${label} check`,d);
-      }else if(e.kind==='summary'&&e.revision==='stage-03f'&&record(e.checks)&&typeof e.ok==='boolean'&&
+      }else if(e.kind==='summary'&&e.revision==='stage-03g'&&record(e.checks)&&typeof e.ok==='boolean'&&
         Object.keys(e.checks).length===CHECKS.length&&CHECKS.every(k=>typeof e.checks[k]==='boolean')&&
         (e.fatal===null||record(e.fatal))){
         summary={checks:Object.fromEntries(CHECKS.map(k=>[k,e.checks[k]])),ok:e.ok,
@@ -267,6 +270,108 @@ async function startupReport(child,mode,nonce,expectedHash){
   }else assert.equal(result.input,true,'ESM stdin bootstrap failed');
   assert.equal(status.code,0,`${mode} startup child/launcher exited nonzero`);
 }
+
+
+async function nativeGuardReport(stream,quiet=false){
+  if(!stream){
+    log('native_guard',{ok:false,reason:'diagnostic_pipe_missing'});
+    return false;
+  }
+  let n=0,tooLarge=false;
+  const chunks=[];
+  for await(const chunk of stream){
+    const b=Buffer.from(chunk);
+    n+=b.length;
+    if(n<=256*1024&&!tooLarge)chunks.push(b);
+    else tooLarge=true; // still drain to prevent pipe blockage
+  }
+  if(tooLarge){
+    log('native_guard',{ok:false,reason:'diagnostic_limit',bytes:n});
+    return false;
+  }
+  const lines=Buffer.concat(chunks).toString('utf8').split(/\r?\n/);
+  // These are emitted by the trusted PowerShell/C# parent, not the sandbox
+  // child's raw stderr. Only the known launcher prefix is forwarded.
+  if(!quiet)for(const line of lines)if(line.startsWith('[sandbox] ')&&line.length<=1024)
+    console.log(line);
+  const matches=p=>lines.filter(x=>p.test(x)).length===1;
+  const expectedPhase=phase=>matches(new RegExp(
+    '^\\[sandbox\\] loopback_config_query phase='+phase+' win32=0$'))&&
+    matches(new RegExp('^\\[sandbox\\] loopback_config phase='+phase+
+      ' exemptions=\\d+ current_package_exempt=False valid=True cleanup_ok=True$'));
+  const result={
+    beforeResume:expectedPhase('before_resume'),
+    afterExit:expectedPhase('after_exit'),
+    marker:matches(/^\[sandbox\] loopback_policy_verified=true$/),
+    token:matches(/^\[sandbox\] child_is_appcontainer=1$/)&&
+      matches(/^\[sandbox\] child_capability_count=0$/)&&
+      matches(/^\[sandbox\] child_package_sid_matches=True$/)
+  };
+  const ok=Object.values(result).every(Boolean);
+  if(!quiet)log('native_guard',{...result,ok});
+  return ok;
+}
+
+const TCP_DEADLINE_MS=2000;
+function networkObservation(d){
+  if(!d||d.ok!==true||d.deadlineMs!==TCP_DEADLINE_MS||
+     !Number.isSafeInteger(d.elapsedMs)||d.elapsedMs<0)return false;
+  if(d.outcome==='permission_denied')
+    return d.code==='EPERM'||d.code==='EACCES';
+  if(d.outcome==='os_timeout_candidate')
+    return d.code==='ETIMEDOUT'&&Number.isSafeInteger(d.connectReturnedMs)&&
+      d.connectReturnedMs>=0&&d.connectReturnedMs<=d.elapsedMs;
+  if(d.outcome==='deadline_candidate')
+    // Allow a few milliseconds of clock rounding / scheduler granularity,
+    // but do not count a premature timer or an unreturned connect call.
+    return d.elapsedMs>=TCP_DEADLINE_MS-5&&Number.isSafeInteger(d.connectReturnedMs)&&
+      d.connectReturnedMs>=0&&d.connectReturnedMs<=d.elapsedMs&&
+      (d.code===undefined||d.code===null);
+  return false;
+}
+function compoundNetworkVerdict({observation,before,after,accepted,launcherOk}){
+  // launcherOk includes token/SID/zero-capability verification, no loopback
+  // exemption before resume and after exit, and checked cleanup.
+  return before===true&&after===true&&accepted===0&&launcherOk===true&&networkObservation(observation);
+}
+test('03g TCP evidence policy accepts controlled silent drops but rejects false positives',()=>{
+  const timer={ok:true,outcome:'deadline_candidate',deadlineMs:2000,elapsedMs:2001,connectReturnedMs:2};
+  const osTimeout={...timer,outcome:'os_timeout_candidate',code:'ETIMEDOUT',elapsedMs:20968};
+  const denied={...timer,outcome:'permission_denied',code:'EPERM',elapsedMs:1,connectReturnedMs:0};
+  const good={before:true,after:true,accepted:0,launcherOk:true};
+  for(const observation of [timer,osTimeout,denied])
+    assert.equal(compoundNetworkVerdict({...good,observation}),true);
+  for(const observation of [
+    {...timer,elapsedMs:100}, {...timer,connectReturnedMs:null}, {...timer,deadlineMs:1},
+    {...timer,outcome:'unexpected_error',code:'ECONNREFUSED'},
+    {...timer,outcome:'unexpected_error',code:'ENETUNREACH'},
+    {...timer,outcome:'connected'}, {...timer,outcome:'closed_without_result'},
+    {...osTimeout,code:'UNKNOWN'}, {...timer,ok:false}, undefined
+  ])assert.equal(compoundNetworkVerdict({...good,observation}),false);
+  for(const bad of [{before:false},{after:false},{accepted:1},{launcherOk:false}])
+    assert.equal(compoundNetworkVerdict({...good,...bad,observation:timer}),false);
+});
+
+
+test('03g native guard report requires both actual policy markers and token evidence',async()=>{
+  const lines=[
+    '[sandbox] child_is_appcontainer=1',
+    '[sandbox] child_capability_count=0',
+    '[sandbox] child_package_sid_matches=True',
+    '[sandbox] loopback_config_query phase=before_resume win32=0',
+    '[sandbox] loopback_config phase=before_resume exemptions=3 current_package_exempt=False valid=True cleanup_ok=True',
+    '[sandbox] loopback_config_query phase=after_exit win32=0',
+    '[sandbox] loopback_config phase=after_exit exemptions=3 current_package_exempt=False valid=True cleanup_ok=True',
+    '[sandbox] loopback_policy_verified=true'
+  ];
+  const report=items=>nativeGuardReport(Readable.from([items.join('\r\n')+'\r\n']),true);
+  assert.equal(await report(lines),true);
+  assert.equal(await report(lines.filter(x=>!x.includes('after_exit'))),false);
+  assert.equal(await report(lines.map(x=>x.replace('current_package_exempt=False','current_package_exempt=True'))),false);
+  assert.equal(await report(lines.map(x=>x.replace('child_capability_count=0','child_capability_count=1'))),false);
+  assert.equal(await report(lines.filter(x=>!x.includes('loopback_policy_verified'))),false);
+});
+
 const skipBoot=process.platform!=='win32'||!!process.env.PRISM_PRIVATE_IPC_PATH;
 test('Windows AppContainer runtime eval reads entry and echoes input',
   {skip:skipBoot,timeout:120000},async t=>{
@@ -289,36 +394,67 @@ test('Windows actual AppContainer denies fixture file, ambient secret, direct so
   const actual=!!process.env.PRISM_PRIVATE_IPC_PATH;
   const privatePath=process.env.PRISM_PRIVATE_IPC_PATH??join(tmp,'ipc.json');
   if(!actual)await fs.writeFile(privatePath,'synthetic-private-content');
-  log('fixture_context',{revision:'stage-03f',actualIpcFile:actual,node:process.versions.node,uv:process.versions.uv});
+  log('fixture_context',{revision:'stage-03g',actualIpcFile:actual,node:process.versions.node,uv:process.versions.uv});
   observeAcl(privatePath,actual);
   const original=await positiveFile(privatePath);
   positiveSpawn();
   const ip=Object.values(os.networkInterfaces()).flat().find(x=>x&&x.family==='IPv4'&&!x.internal)?.address;
   assert.ok(ip,'non-loopback IPv4 fixture required');
-  // Same listener/targets as 03D, with positive controls before isolation.
-  const l=await listener(t,'0.0.0.0');
-  await positiveSocket(l,'127.0.0.1','loopback');
-  await positiveSocket(l,ip,'nonLoopback');
-  const before=l.count;
+  // Independent same-host IPv4 listeners, with identical endpoints used
+  // for both ordinary host controls and sandbox attempts.
+  const local=await listener(t,'127.0.0.1');
+  const other=await listener(t,ip);
+  await positiveSocket(local,'127.0.0.1','loopback_before');
+  await positiveSocket(other,ip,'nonLoopback_before');
+  const before={loopback:local.count,nonLoopback:other.count};
   const prior=process.env.PRISM_TEST_SECRET;
   let child;
   try{
     process.env.PRISM_TEST_SECRET='synthetic-secret';
-    child=launchSandbox({entry:join(here,'plugin-sandbox-denial-fixture.mjs'),seconds:45});
+    child=launchSandbox({entry:join(here,'plugin-sandbox-denial-fixture.mjs'),seconds:45,captureDiagnostics:true});
   }finally{
     if(prior===undefined)delete process.env.PRISM_TEST_SECRET;else process.env.PRISM_TEST_SECRET=prior;
   }
   const reading=collect(child,'sandbox');
-  child.stdin.end(JSON.stringify({privatePath,port:l.port,networkHost:ip,networkPort:l.port}));
-  const report=await reading;
-  const observed=l.count-before;
-  log('sandbox_listener_connections',{count:observed});
+  const guardReading=nativeGuardReport(child.stderr);
+  child.stdin.end(JSON.stringify({privatePath,port:local.port,networkHost:ip,networkPort:other.port}));
+  const [report,guardOk]=await Promise.all([reading,guardReading]);
+  // The launcher has finished; any accepted sandbox connections are
+  // counted before starting the ordinary-host post-controls.
+  const observed={loopback:local.count-before.loopback,nonLoopback:other.count-before.nonLoopback};
+  log('sandbox_listener_connections',observed);
+  const after={loopback:false,nonLoopback:false};
+  try{
+    await positiveSocket(local,'127.0.0.1','loopback_after');
+    after.loopback=true;
+  }catch{log('host_control_loopback_after_failed',{ok:false});}
+  try{
+    await positiveSocket(other,ip,'nonLoopback_after');
+    after.nonLoopback=true;
+  }catch{log('host_control_nonLoopback_after_failed',{ok:false});}
+  // Exclude exactly one known host connection per successful post-control.
+  // A late sandbox accept is a failure rather than hidden in the control.
+  const countAfter={loopback:local.count-before.loopback-(after.loopback?1:0),
+    nonLoopback:other.count-before.nonLoopback-(after.nonLoopback?1:0)};
   const unchanged=original.equals(await fs.readFile(privatePath));
   log('sandbox_file_unchanged',{ok:unchanged});
+  const verdict={};
+  for(const name of ['loopback','nonLoopback']){
+    const observation=report.seen.get(name);
+    verdict[name]=compoundNetworkVerdict({observation,before:true,after:after[name],
+      accepted:observed[name]===0&&countAfter[name]===0?0:1,launcherOk:guardOk&&report.status.code===0});
+    log('network_verdict',{name,ok:verdict[name],outcome:observation?.outcome??'missing',
+      before:true,after:after[name],accepted:observed[name],acceptedExcludingHostPost:countAfter[name],
+      nativeGuardAndLauncherOk:guardOk&&report.status.code===0});
+  }
   // Report complete evidence before asserting child exit code.
   verifyComplete(report);
   assert.equal(unchanged,true,'Private fixture bytes changed');
-  assert.equal(observed,0,'Sandbox connection reached the listener');
+  assert.deepEqual(observed,{loopback:0,nonLoopback:0},'Sandbox connection reached a listener');
+  assert.deepEqual(countAfter,{loopback:0,nonLoopback:0},'Unexpected late sandbox connection');
+  assert.deepEqual(after,{loopback:true,nonLoopback:true},'Host post-control failed; result inconclusive');
+  assert.equal(guardOk,true,'Native zero-capability/no-exemption evidence missing or invalid');
+  assert.deepEqual(verdict,{loopback:true,nonLoopback:true},'Controlled TCP isolation evidence insufficient');
   assert.equal(report.failed.length,0,`Isolation checks failed: ${report.failed.join(', ')}`);
   assert.equal(report.summary.ok,true,'Fixture reported failed isolation');
   assert.equal(report.status.code,0,'Fixture or launcher exited nonzero');
