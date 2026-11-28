@@ -1,0 +1,4 @@
+PASS: Node wiring script syntax; fixture anchors; repeat idempotence; missing-anchor no-write.
+PASS: Chinese/English locale insertion fixture; new literal translation key coverage.
+PASS: TypeScript transpile syntax (not full project typecheck); workflow YAML parse.
+NOT RUN: Rust compile and unit tests, full frontend test suite/typecheck, Windows packaging/GUI/IDM detection.
