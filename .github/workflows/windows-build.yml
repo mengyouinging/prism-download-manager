@@ -1,0 +1,151 @@
+name: Prism v1 Windows build
+on:
+  push:
+    branches: ['feat/plugin-framework-cloud-v1']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: prism-v1-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  PRISM_TARGET: x86_64-pc-windows-msvc
+  PRISM_BASE_SHA: 232dd7045a58f6428c793d1e96fd4d796ac43f66
+
+jobs:
+  windows:
+    name: Windows x64 (${{ matrix.lane }})
+    runs-on: windows-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [baseline, feature]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out untouched upstream tag
+        if: matrix.lane == 'baseline'
+        uses: actions/checkout@v5
+        with:
+          repository: FortoGraphy/prism-download-manager
+          ref: refs/tags/v1.2.7
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Check out feature revision
+        if: matrix.lane == 'feature'
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify source identity
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $actual = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read source revision' }
+          if ($env:LANE -eq 'baseline') {
+            if ($actual -ne $env:PRISM_BASE_SHA) { throw "Unexpected v1.2.7 tag revision: $actual" }
+          } else {
+            git merge-base --is-ancestor $env:PRISM_BASE_SHA HEAD
+            if ($LASTEXITCODE -ne 0) { throw 'Feature is not descended from the verified release commit' }
+            if (-not (Test-Path 'crates/prism-core/src/plugin.rs')) { throw 'Stage 1 module missing' }
+            if (-not (Select-String -Quiet -SimpleMatch 'pub mod plugin;' 'crates/prism-core/src/lib.rs')) { throw 'Apply the stage 1 wiring script before pushing' }
+            if (-not (Select-String -Quiet -SimpleMatch 'crate::plugin::routes' 'crates/prism-core/src/ipc.rs')) { throw 'Plugin IPC wiring missing' }
+          }
+          if ((Get-Content 'app/src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version -ne '1.2.7') {
+            throw 'Stage 1 expects upstream version 1.2.7'
+          }
+          if (git status --porcelain) { throw 'Checkout is not clean' }
+          Write-Host "Lane=$env:LANE source=$actual"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Toolchain versions
+        run: |
+          rustc -Vv
+          cargo -V
+          node --version
+          npm --version
+      - name: Rust workspace tests
+        run: cargo test --locked --workspace --exclude prism-app --target $env:PRISM_TARGET
+      - name: Stage 1 plugin IPC tests
+        if: matrix.lane == 'feature'
+        run: cargo test --locked -p prism-core --target $env:PRISM_TARGET plugin::tests -- --nocapture
+      - name: Install locked frontend dependencies
+        run: |
+          npm ci --prefix app
+          if ($LASTEXITCODE -ne 0) { throw 'App npm ci failed' }
+          npm ci --prefix extension
+          if ($LASTEXITCODE -ne 0) { throw 'Extension npm ci failed' }
+      - name: App checks
+        run: |
+          npm run typecheck --prefix app
+          if ($LASTEXITCODE -ne 0) { throw 'App typecheck failed' }
+          npm test --prefix app
+          if ($LASTEXITCODE -ne 0) { throw 'App tests failed' }
+      - name: Extension checks
+        run: |
+          npm run typecheck --prefix extension
+          if ($LASTEXITCODE -ne 0) { throw 'Extension typecheck failed' }
+          npm test --prefix extension
+          if ($LASTEXITCODE -ne 0) { throw 'Extension tests failed' }
+          npm run build --prefix extension
+          if ($LASTEXITCODE -ne 0) { throw 'Extension build failed' }
+      - name: Build native messaging sidecar
+        run: node scripts/build-sidecar.mjs --target $env:PRISM_TARGET
+      - name: Package Windows installer
+        working-directory: app
+        # Deliberately no official upstream signing secrets and no updater artifacts.
+        run: |
+          npx --no-install tauri build --target $env:PRISM_TARGET --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          if ($LASTEXITCODE -ne 0) { throw 'Tauri package build failed' }
+      - name: Collect installer, extensions and SHA-256
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = New-Item -ItemType Directory -Force 'ci-artifacts'
+          $base = "target/$env:PRISM_TARGET/release/bundle/nsis"
+          $setup = @(Get-ChildItem $base -File -Filter '*_x64-setup.exe')
+          if ($setup.Count -ne 1 -or $setup[0].Length -le 0) { throw 'Expected exactly one nonempty x64 NSIS installer' }
+          Copy-Item $setup[0].FullName $dir.FullName
+          foreach ($browser in @('chromium', 'firefox')) {
+            $extension = "extension/build/$browser"
+            if (-not (Test-Path "$extension/manifest.json")) { throw "Missing $browser extension manifest" }
+            Compress-Archive -Path "$extension/*" -DestinationPath "$($dir.FullName)/extension-$browser.zip"
+          }
+          git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { throw 'Build changed tracked source or lockfiles' }
+          @(
+            "lane=$env:LANE"
+            "source=$((git rev-parse HEAD).Trim())"
+            "base=$env:PRISM_BASE_SHA"
+            "run_id=$env:GITHUB_RUN_ID"
+            "run_attempt=$env:GITHUB_RUN_ATTEMPT"
+            "target=$env:PRISM_TARGET"
+            "rust=$(rustc --version)"
+            "node=$(node --version)"
+            'checks=workspace tests, app tests/typecheck, extension tests/typecheck/build, nsis packaging'
+            'manual_gui_and_cloud_tests=NOT_RUN'
+            'installer_signing=not_configured'
+          ) | Set-Content "$($dir.FullName)/BUILD-INFO.txt" -Encoding utf8
+          Get-ChildItem $dir.FullName -File | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+          } | Set-Content "$($dir.FullName)/SHA256SUMS.txt" -Encoding ascii
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: prism-${{ matrix.lane }}-windows-x64-${{ github.run_attempt }}
+          path: ci-artifacts/
+          if-no-files-found: error
+          retention-days: 14
