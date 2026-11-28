@@ -9,6 +9,9 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
 use url::{Host, Url};
 
+mod dispatch;
+pub use dispatch::{Reply, CallError, ErrorCode};
+#[cfg(test)] mod supervisor;
 pub const PROTOCOL_VERSION: u32 = 1;
 const LEASE: Duration = Duration::from_secs(30);
 const MAX_SESSIONS: usize = 32;
@@ -145,6 +148,7 @@ struct Session {
     token: String,
     registered: bool,
     deadline: Instant,
+    work: dispatch::Work,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,7 +183,7 @@ impl PluginRegistry {
         getrandom::fill(&mut bytes).map_err(|_| PluginError::RandomUnavailable)?;
         let token = hex::encode(bytes);
         sessions.insert(manifest.id.clone(), Session {
-            manifest, token: token.clone(), registered: false, deadline: now + LEASE,
+            manifest, token: token.clone(), registered: false, deadline: now + LEASE, work: dispatch::Work::default(),
         });
         Ok(LaunchGrant { token })
     }
@@ -268,7 +272,8 @@ pub(crate) fn routes(registry: Arc<PluginRegistry>) -> Router {
         .route("/v1/plugins/register", post(register_route))
         .route("/v1/plugins/heartbeat", post(heartbeat_route))
         .layer(DefaultBodyLimit::max(16 * 1024))
-        .with_state(registry)
+        .with_state(registry.clone())
+        .merge(dispatch::routes(registry))
 }
 
 #[cfg(test)]
