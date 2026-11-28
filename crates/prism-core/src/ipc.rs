@@ -38,6 +38,7 @@ struct AppState {
 
 pub struct IpcServer {
     pub info: IpcInfo,
+    pub plugins: Arc<crate::plugin::PluginRegistry>,
     file: PathBuf,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -56,10 +57,12 @@ impl IpcServer {
             token: Arc::new(token.clone()),
             handler,
         };
+        let plugins = Arc::new(crate::plugin::PluginRegistry::default());
         let app = Router::new()
             .route("/v1/health", get(health))
             .route("/v1/message", post(message))
-            .with_state(state);
+            .with_state(state)
+            .merge(crate::plugin::routes(plugins.clone()));
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
             let server = axum::serve(listener, app).with_graceful_shutdown(async {
@@ -79,6 +82,7 @@ impl IpcServer {
         tracing::info!(port, "ipc server listening");
         Ok(Self {
             info,
+            plugins,
             file: ipc_file.to_path_buf(),
             shutdown: Some(tx),
         })
