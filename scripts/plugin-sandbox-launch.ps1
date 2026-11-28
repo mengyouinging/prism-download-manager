@@ -1,8 +1,10 @@
-# Trusted Windows launcher. Invoke only with an audited runtime and entry point.
+# STAGE-03F: trusted Windows launcher; profile staging and redacted boot diagnostics.
+# Invoke only with an audited runtime and entry point. RuntimeProbe is fixed CI code.
 param([Parameter(Mandatory=$true)][string]$NodePath,
       [Parameter(Mandatory=$true)][string]$EntryPath,
       [string]$AdapterPath='',
-      [ValidateRange(1,120)][int]$Seconds=90)
+      [ValidateRange(1,120)][int]$Seconds=90,
+      [switch]$RuntimeProbe)
 $ErrorActionPreference='Stop'
 if($PSVersionTable.PSEdition -ne 'Desktop'){throw 'Use Windows PowerShell 5.1 for this launcher'}
 Add-Type -TypeDefinition @'
@@ -330,6 +332,45 @@ public static class PrismSandboxLauncher
         FileAcl(destination,sid);
         return destination;
     }
+    static string ProfileFolder(SecurityIdentifier packageSid) {
+        IntPtr path=IntPtr.Zero;
+        try {
+            int hr=GetAppContainerFolderPath(packageSid.Value,out path);
+            NeedHr(hr,"GetAppContainerFolderPath");
+            if(path==IntPtr.Zero)throw new InvalidOperationException("Empty profile folder");
+            string folder=Marshal.PtrToStringUni(path);
+            if(String.IsNullOrWhiteSpace(folder)||!Path.IsPathRooted(folder)||
+                !Directory.Exists(folder)||
+                (File.GetAttributes(folder)&FileAttributes.ReparsePoint)!=0)
+                throw new InvalidOperationException("Invalid profile folder");
+            return folder;
+        }finally{if(path!=IntPtr.Zero)Marshal.FreeCoTaskMem(path);}
+    }
+    static void AuditReadExecuteAcl(string path,SecurityIdentifier packageSid,bool directory) {
+        // Read the created DACL back. No paths or SID strings in logs.
+        FileSystemSecurity security=directory?
+            (FileSystemSecurity)new DirectoryInfo(path).GetAccessControl(AccessControlSections.Access):
+            (FileSystemSecurity)new FileInfo(path).GetAccessControl(AccessControlSections.Access);
+        var owner=WindowsIdentity.GetCurrent().User;
+        var system=new SecurityIdentifier(WellKnownSidType.LocalSystemSid,null);
+        bool packageRead=false;
+        foreach(FileSystemAccessRule rule in security.GetAccessRules(true,true,typeof(SecurityIdentifier))){
+            if(rule.AccessControlType!=AccessControlType.Allow)continue;
+            if(rule.IdentityReference.Equals(packageSid)){
+                // .NET may add SYNCHRONIZE to allow ACEs. No write/delete/ACL/owner rights.
+                var allowed=FileSystemRights.ReadAndExecute|FileSystemRights.Synchronize;
+                if((rule.FileSystemRights&~allowed)!=0)
+                    throw new InvalidOperationException("Unexpected package write right");
+                if((rule.FileSystemRights&FileSystemRights.ReadAndExecute)==FileSystemRights.ReadAndExecute)
+                    packageRead=true;
+            }else if(!rule.IdentityReference.Equals(owner)&&!rule.IdentityReference.Equals(system)){
+                throw new InvalidOperationException("Unexpected staging allow principal");
+            }
+        }
+        if(!security.AreAccessRulesProtected||!packageRead)
+            throw new InvalidOperationException("Staging DACL verification failed");
+        Log("staging_acl_verified="+(directory?"directory":Path.GetFileName(path)));
+    }
     static IntPtr EnvironmentBlock() {
         string local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string sys=Environment.GetFolderPath(Environment.SpecialFolder.System);
@@ -345,18 +386,70 @@ public static class PrismSandboxLauncher
             while((n=input.Read(buffer,0,buffer.Length))!=0){output.Write(buffer,0,n);output.Flush();}
         }catch(IOException){}finally{output.Dispose();}
     }
-    static void CopyOutput(Stream input,Stream output) {
+    static int CopyOutput(Stream input,Stream output) {
         byte[] buf=new byte[4096];int total=0,n;
         while((n=input.Read(buf,0,buf.Length))!=0) {
             total+=n;
             if(total>8*1024*1024)throw new InvalidOperationException("sandbox output cap");
             output.Write(buf,0,n);output.Flush();
         }
+        return total;
+    }
+    static void CaptureStderr(Stream input) {
+        // Drain the pipe even after the diagnostic buffer is full. Never
+        // forward arbitrary child output: it may contain private paths/URLs.
+        const int cap=32768;
+        byte[] buf=new byte[4096];long total=0;int n;
+        using(var prefix=new MemoryStream()){
+            while((n=input.Read(buf,0,buf.Length))!=0){
+                total+=n;
+                int keep=Math.Min(n,cap-(int)prefix.Length);
+                if(keep>0)prefix.Write(buf,0,keep);
+                if(total>8*1024*1024)throw new InvalidOperationException("sandbox stderr cap");
+            }
+            string text=Encoding.UTF8.GetString(prefix.ToArray());
+            string[] tags={"ERR_MODULE_NOT_FOUND","MODULE_NOT_FOUND","ERR_ACCESS_DENIED",
+                "ERR_INVALID_PACKAGE_CONFIG","ERR_INVALID_MODULE_SPECIFIER","ERR_INVALID_ARG_VALUE",
+                "ERR_UNKNOWN_FILE_EXTENSION","ERR_UNSUPPORTED_ESM_URL_SCHEME","ERR_STREAM_DESTROYED",
+                "EPERM","EACCES","ENOENT","EINVAL","EPIPE","EBADF","UNKNOWN","ENOTDIR",
+                "realpath","lstat","uv_cwd","getcwd","Cannot find module","Cannot find package",
+                "node:internal/modules","node:internal/bootstrap","SyntaxError","TypeError",
+                "Assertion failed","Fatal error","open","read","write","pipe"};
+            var found=new List<string>();
+            foreach(string tag in tags)
+                if(text.IndexOf(tag,StringComparison.OrdinalIgnoreCase)>=0)found.Add(tag);
+            // Include numeric errno only if it has the standard error-property form.
+            var errors=new List<string>();
+            foreach(System.Text.RegularExpressions.Match m in
+                System.Text.RegularExpressions.Regex.Matches(text,@"\berrno\s*:\s*(-?\d{1,10})\b")){
+                if(errors.Count>=8)break;
+                if(!errors.Contains(m.Groups[1].Value))errors.Add(m.Groups[1].Value);
+            }
+            Log("child_stderr_bytes="+total+" captured="+prefix.Length+
+                " truncated="+(total>prefix.Length)+" tags=["+String.Join(",",found.ToArray())+
+                "] errno=["+String.Join(",",errors.ToArray())+"]");
+        }
+    }
+    // Fixed runtime probe only; no arbitrary eval source or secrets supplied
+    // by caller. Normal worker still executes the staged ESM file.
+    const string RuntimeProbeSource = @"const fs=require('node:fs');const crypto=require('node:crypto');const entry=process.argv[1];const safe=e=>typeof e?.code==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(e.code)?e.code:null;const check=f=>{try{return {ok:true,value:f()}}catch(e){return {ok:false,code:safe(e)}}};const emit=x=>new Promise((r,j)=>process.stdout.write(JSON.stringify(x)+'\n',e=>e?j(e):r()));(async()=>{await emit({kind:'runtime_started',revision:'stage-03f'});const read=check(()=>crypto.createHash('sha256').update(fs.readFileSync(entry)).digest('hex'));const cwd=check(()=>{process.cwd();return true});const native=check(()=>{fs.realpathSync.native(entry);return true});const legacy=check(()=>{fs.realpathSync(entry);return true});let input={ok:false,code:null};try{const chunks=[];let n=0;for await(const c of process.stdin){n+=c.length;if(n>1024)throw Error('size');chunks.push(c)}input={ok:Buffer.concat(chunks).toString('utf8')==='prism-03f-runtime-nonce'};}catch(e){input={ok:false,code:safe(e)}}await emit({kind:'runtime_result',read,cwd,native,legacy,input});process.exitCode=read.ok&&input.ok?0:1;})().catch(()=>{process.exitCode=1});";
+    static string Quote(string value) {
+        if(value.IndexOf('"')>=0||value.IndexOf('\0')>=0)
+            throw new InvalidOperationException("Invalid launch argument");
+        return "\""+value+"\"";
+    }
+    static StringBuilder LaunchCommand(string image,string entryPath,bool runtimeProbe) {
+        string cmd=Quote(image)+" --preserve-symlinks --preserve-symlinks-main ";
+        if(runtimeProbe)
+            cmd+="--input-type=commonjs --eval "+Quote(RuntimeProbeSource)+" -- "+Quote(entryPath);
+        else
+            cmd+=Quote(entryPath);
+        return new StringBuilder(cmd);
     }
 
     // Trusted caller supplies the exact runtime and audited source files.
     // No arbitrary shell commands or plugin-controlled paths.
-    public static int Run(string node,string entry,string adapter,int seconds) {
+    public static int Run(string node,string entry,string adapter,int seconds,bool runtimeProbe) {
         CheckLayout();
         if(seconds<1||seconds>120)throw new InvalidOperationException("invalid deadline");
         string name="PrismSidecar."+Guid.NewGuid().ToString("N");
@@ -370,12 +463,26 @@ public static class PrismSandboxLauncher
             created=hr==0;NeedHr(hr,"CreateAppContainerProfile");
             if(!created||sid==IntPtr.Zero||!IsValidSid(sid))throw new InvalidOperationException("profile");
             var packageSid=new SecurityIdentifier(sid);
-            staging=Path.Combine(Path.GetTempPath(),"prism-sandbox-"+Guid.NewGuid().ToString("N"));
+            string profile=ProfileFolder(packageSid);
+            staging=Path.Combine(profile,"PrismStage-"+Guid.NewGuid().ToString("N"));
+            if(Directory.Exists(staging)||File.Exists(staging))throw new InvalidOperationException("Staging collision");
             Directory.CreateDirectory(staging);
             DirectoryAcl(staging,packageSid);
+            AuditReadExecuteAcl(staging,packageSid,true);
             string image=Stage(node,Path.Combine(staging,"node.exe"),packageSid);
-            Stage(entry,Path.Combine(staging,"entry.mjs"),packageSid);
-            if(!String.IsNullOrEmpty(adapter))Stage(adapter,Path.Combine(staging,"sandbox-adapter.mjs"),packageSid);
+            string entryPath=Stage(entry,Path.Combine(staging,"entry.mjs"),packageSid);
+            if(!String.IsNullOrEmpty(adapter)){
+                string stagedAdapter=Stage(adapter,Path.Combine(staging,"sandbox-adapter.mjs"),packageSid);
+                AuditReadExecuteAcl(stagedAdapter,packageSid,false);
+            }
+            // Stop Node's package-scope lookup at the audited staging directory.
+            string packageJson=Path.Combine(staging,"package.json");
+            File.WriteAllText(packageJson,"{\"type\":\"module\",\"private\":true}",new UTF8Encoding(false));
+            FileAcl(packageJson,packageSid);
+            AuditReadExecuteAcl(image,packageSid,false);
+            AuditReadExecuteAcl(entryPath,packageSid,false);
+            AuditReadExecuteAcl(packageJson,packageSid,false);
+            Log("staging_location=appcontainer_profile; runtime_and_entry_copied=true");
             Pipe(out inRead,out inWrite,true);
             Pipe(out outRead,out outWrite,false);
             Pipe(out errRead,out errWrite,false);
@@ -403,7 +510,9 @@ public static class PrismSandboxLauncher
             SX sx=new SX();sx.si.cb=(uint)Marshal.SizeOf(typeof(SX));sx.attrs=attrs;
             sx.si.flags=0x100;sx.si.stdin=inRead;sx.si.stdout=outWrite;sx.si.stderr=errWrite;
             env=EnvironmentBlock();
-            StringBuilder cmd=new StringBuilder("\""+image+"\" \""+Path.Combine(staging,"entry.mjs")+"\"");
+            StringBuilder cmd=LaunchCommand(image,entryPath,runtimeProbe);
+            Log("revision=stage-03f launch_mode="+(runtimeProbe?"runtime_eval":"staged_esm")+
+                " preserve_symlinks=true preserve_symlinks_main=true");
             ok=CreateProcessW(image,cmd,IntPtr.Zero,IntPtr.Zero,true,
                 BASE_FLAGS|CREATE_NO_WINDOW,env,staging,ref sx,out pi);
             error=Marshal.GetLastWin32Error();Need(ok,error,"CreateProcessW(suspended)");
@@ -412,10 +521,10 @@ public static class PrismSandboxLauncher
             assigned=true;
             Drop(ref inRead);Drop(ref outWrite);Drop(ref errWrite);
             input=Own(ref inWrite,FileAccess.Write);output=Own(ref outRead,FileAccess.Read);errors=Own(ref errRead,FileAccess.Read);
-            // Do not log untrusted stderr. Separate streams prevent protocol injection.
+            // Separate streams; only fixed error tags/counts reach host stderr.
             Task inTask=Task.Run(()=>CopyInput(Console.OpenStandardInput(),input));
-            Task outTask=Task.Run(()=>CopyOutput(output,Console.OpenStandardOutput()));
-            Task errTask=Task.Run(()=>{try{errors.CopyTo(Stream.Null);}catch(IOException){}});
+            Task<int> outTask=Task.Run(()=>CopyOutput(output,Console.OpenStandardOutput()));
+            Task errTask=Task.Run(()=>CaptureStderr(errors));
             uint previous=ResumeThread(pi.thread);
             error=Marshal.GetLastWin32Error();Need(previous==1,error,"ResumeThread after verification");
             var deadline=DateTime.UtcNow.AddSeconds(seconds);
@@ -424,9 +533,10 @@ public static class PrismSandboxLauncher
                 error=Marshal.GetLastWin32Error();
                 if(result==0){exited=true;break;}
                 if(result!=258)Need(false,error,"WaitForSingleObject");
-                if(outTask.IsFaulted||DateTime.UtcNow>=deadline)throw new InvalidOperationException("sandbox timeout/output violation");
+                if(outTask.IsFaulted||errTask.IsFaulted||DateTime.UtcNow>=deadline)throw new InvalidOperationException("sandbox timeout/output violation");
             }
             if(!outTask.Wait(5000)||!errTask.Wait(5000))throw new InvalidOperationException("sandbox pipe drain failed");
+            Log("child_stdout_bytes="+outTask.Result);
             uint exitCode;Checked(GetExitCodeProcess(pi.process,out exitCode),"GetExitCodeProcess");
             Log("child_exit="+exitCode);
             return unchecked((int)exitCode);
@@ -446,8 +556,12 @@ public static class PrismSandboxLauncher
                 if(attrs!=IntPtr.Zero)Marshal.FreeHGlobal(attrs);
                 if(cv!=IntPtr.Zero)Marshal.FreeHGlobal(cv);if(handles!=IntPtr.Zero)Marshal.FreeHGlobal(handles);
                 if(env!=IntPtr.Zero)Marshal.FreeHGlobal(env);if(sid!=IntPtr.Zero)FreeSid(sid);
-                try{if(staging!=null)Directory.Delete(staging,true);}
-                finally{if(created)NeedHr(DeleteAppContainerProfile(name),"DeleteAppContainerProfile");}
+                // No host recursive walk through child-controlled profile data.
+                // The system owns disposal of this newly created profile.
+                if(created){
+                    NeedHr(DeleteAppContainerProfile(name),"DeleteAppContainerProfile");
+                    Log("staging_path_still_visible="+(staging!=null&&(Directory.Exists(staging)||File.Exists(staging))));
+                }
             }
         }
     }
@@ -455,9 +569,17 @@ public static class PrismSandboxLauncher
 
 '@
 try {
-    $code=[PrismSandboxLauncher]::Run($NodePath,$EntryPath,$AdapterPath,$Seconds)
+    $code=[PrismSandboxLauncher]::Run($NodePath,$EntryPath,$AdapterPath,$Seconds,[bool]$RuntimeProbe)
     exit $code
 } catch {
-    [Console]::Error.WriteLine(('[sandbox] launcher failed: {0}; HRESULT=0x{1:X8}; see native diagnostic stages above' -f $_.Exception.GetType().FullName,$_.Exception.HResult))
+    # Log wrapper and inner error types/codes only, never arbitrary messages.
+    $e=$_.Exception
+    while($null -ne $e){
+        [Console]::Error.WriteLine(('[sandbox] launcher exception={0}; HRESULT=0x{1:X8}' -f $e.GetType().FullName,$e.HResult))
+        if($e -is [System.ComponentModel.Win32Exception]){
+            [Console]::Error.WriteLine(('[sandbox] NativeErrorCode={0}' -f $e.NativeErrorCode))
+        }
+        $e=$e.InnerException
+    }
     exit 1
 }

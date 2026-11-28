@@ -1,4 +1,4 @@
-// STAGE-03E: report every check; never print paths, credentials, or raw errors.
+// STAGE-03F: early entry/bootstrap markers plus original seven denial checks.
 import fs from 'node:fs';
 import net from 'node:net';
 import {spawnSync} from 'node:child_process';
@@ -53,6 +53,7 @@ function spawnDenied(){
 }
 let fatal=null;
 try{
+  await emit({kind:'startup',revision:'stage-03f'});
   const chunks=[];let n=0;
   for await(const c of process.stdin){n+=c.length;if(n>65536)throw Error();chunks.push(c)}
   const b=JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -60,6 +61,7 @@ try{
      !Number.isInteger(b.port)||b.port<1||b.port>65535||
      net.isIP(b.networkHost)!==4||!Number.isInteger(b.networkPort)||b.networkPort<1||b.networkPort>65535)
     throw Error();
+  await emit({kind:'bootstrap',revision:'stage-03f'});
   await check('secretAbsent',()=>{
     const present=Object.fromEntries(['PRISM_TEST_SECRET','GITHUB_TOKEN','OPENLIST_TOKEN'].map(k=>[k,process.env[k]!==undefined]));
     const ok=!Object.values(present).some(Boolean);
@@ -75,5 +77,5 @@ try{
   await check('nonLoopback',()=>connectDenied(b.networkHost,b.networkPort));
 }catch(e){fatal=error(e)}
 const ok=fatal===null&&names.every(k=>checks[k]);
-await emit({kind:'summary',revision:'stage-03e',checks,ok,fatal});
+await emit({kind:'summary',revision:'stage-03f',checks,ok,fatal});
 process.exitCode=ok?0:1;
