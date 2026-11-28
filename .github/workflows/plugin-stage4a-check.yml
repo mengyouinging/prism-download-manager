@@ -1,0 +1,48 @@
+name: Prism plugin stage 4a settings
+on:
+  push:
+    branches: [feat/plugin-framework-cloud-v1]
+    paths:
+      - '.github/workflows/plugin-stage4a-check.yml'
+      - 'app/src-tauri/src/plugin_settings.rs'
+      - 'app/src-tauri/src/main.rs'
+      - 'app/src/views/sheets/PluginSettings.tsx'
+      - 'app/src/views/sheets/SettingsSheet.tsx'
+      - 'app/src/locales/**'
+      - 'crates/prism-core/src/plugin/catalog.rs'
+      - 'crates/prism-core/src/plugin/idm.rs'
+      - 'crates/prism-core/src/plugin.rs'
+      - 'scripts/apply-plugin-stage4a.mjs'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  settings:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify wiring is committed
+        shell: pwsh
+        run: |
+          node scripts/apply-plugin-stage4a.mjs
+          if($LASTEXITCODE -ne 0){throw 'Settings wiring failed'}
+          git diff --exit-code
+          if($LASTEXITCODE -ne 0){throw 'Apply stage 4A wiring before committing'}
+      - run: cargo test --locked -p prism-core plugin::catalog::tests -- --nocapture
+      - run: cargo test --locked -p prism-core plugin::idm::tests -- --nocapture
+      - name: Frontend typecheck and tests
+        shell: pwsh
+        run: |
+          npm ci --prefix app
+          if($LASTEXITCODE -ne 0){throw 'npm ci failed'}
+          npm run typecheck --prefix app
+          if($LASTEXITCODE -ne 0){throw 'typecheck failed'}
+          npm test --prefix app
+          if($LASTEXITCODE -ne 0){throw 'frontend tests failed'}
