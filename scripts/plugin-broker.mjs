@@ -3,7 +3,6 @@
 // Only a fixed OpenList read-only API and existing Prism plugin routes.
 import http from 'node:http';
 import {spawn} from 'node:child_process';
-import {createInterface} from 'node:readline';
 import {resolve,join} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 
@@ -30,6 +29,10 @@ function httpsUrl(raw,hosts){
   if(u.protocol!=='https:'||u.username||u.password||u.port||u.hash||!hosts.includes(u.hostname))fail();
   return raw;
 }
+// HTTP status is trusted host-only metadata, never sent to the worker.
+class UpstreamHttpError extends Error {
+  constructor(status){super('broker upstream rejected');this.status=status;}
+}
 function localPost(p,route,body,authorization){
   if(!port(p)||!authOk(authorization))fail();
   const bytes=Buffer.from(JSON.stringify(body));
@@ -39,7 +42,7 @@ function localPost(p,route,body,authorization){
     const q=http.request({host:'127.0.0.1',port:p,path:route,method:'POST',agent:false,
       headers:{Authorization:authorization,'Content-Type':'application/json','Content-Length':bytes.length}},r=>{
       if(r.statusCode===204){r.resume();resolve(null);return}
-      if(r.statusCode!==200){r.destroy();error();return}
+      if(r.statusCode!==200){reject(new UpstreamHttpError(r.statusCode));r.destroy();return}
       let n=0;const chunks=[];
       r.on('data',c=>{n+=c.length;if(n>512*1024){r.destroy();error()}else chunks.push(c)});
       r.on('aborted',error);r.on('error',error);
@@ -93,23 +96,35 @@ export function makeBroker(boot,request=localPost){
   const publicBoot={kind:'bootstrap',plugin_id:'cloud',version:boot.version,
     config:{mounts,allowed_hosts:hosts,drives,handoffs}};
   const grant='Bearer '+boot.token,openlistAuth=cfg.token;
-  let registered=false,active=null;
+  let registered=false,active=null,revoked=false;
   let totalRequests=0;
+  // Only a real HTTP auth rejection from the existing Prism IPC, after
+  // registration, ends this session. OpenList failures and worker data cannot
+  // trigger this transition. No retry or forwarding after authorization loss.
+  async function prismPost(route,body){
+    try{return await request(boot.port,route,body,grant)}
+    catch(e){
+      if(registered&&e instanceof UpstreamHttpError&&(e.status===401||e.status===403)){
+        revoked=true;active=null;resolvedPaths.clear();
+      }
+      throw e;
+    }
+  }
   async function call(route,b){
-    if(++totalRequests>10000||!record(b))fail();
+    if(revoked||++totalRequests>10000||!record(b))fail();
     if(route==='/v1/plugins/register'){
       if(registered||!exact(b,['plugin_id','version','protocol','capabilities'])||
         b.plugin_id!=='cloud'||b.version!==boot.version||b.protocol!==1||
         !Array.isArray(b.capabilities)||b.capabilities.length!==3||
         new Set(b.capabilities).size!==3||!['resolve','list','refresh'].every(x=>b.capabilities.includes(x)))fail();
-      const r=await request(boot.port,route,b,grant);
+      const r=await prismPost(route,b);
       if(r?.ok!==true)fail();
       registered=true;return {ok:true,protocol:1,heartbeat_seconds:10};
     }
     if(!registered)fail();
     if(route==='/v1/plugins/heartbeat'||route==='/v1/plugins/poll'){
       if(!exact(b,['plugin_id'])||b.plugin_id!=='cloud')fail();
-      const r=await request(boot.port,route,{plugin_id:'cloud'},grant);
+      const r=await prismPost(route,{plugin_id:'cloud'});
       if(route.endsWith('/heartbeat'))return {ok:r?.ok===true};
       if(r===null)return null;
       if(active||!idOk(r?.id)||!record(r.operation))fail();
@@ -126,7 +141,7 @@ export function makeBroker(boot,request=localPost){
     if(route==='/v1/plugins/complete'){
       if(!exact(b,['plugin_id','id','reply'])||b.plugin_id!=='cloud'||!active||b.id!==active.id||!record(b.reply))fail();
       // Prism's existing scoped registry performs result type/domain checks.
-      const r=await request(boot.port,route,b,grant);
+      const r=await prismPost(route,b);
       active=null;return r;
     }
     if(route!=='/api/fs/list'&&route!=='/api/fs/get')fail();
@@ -175,17 +190,17 @@ export function makeBroker(boot,request=localPost){
       header:hasHeader?'unsupported':'',hashinfo:cleanHash(d.hashinfo),hash_info:cleanHash(d.hash_info)}};
   }
   const resolvedPaths=new Map();
-  return {publicBoot,call};
+  return {publicBoot,call,get revoked(){return revoked}};
 }
 
-export function launchSandbox({node=process.execPath,entry,adapter='',seconds=90,runtimeProbe=false,captureDiagnostics=false}){
+export function launchSandbox({node=process.execPath,entry,adapter='',seconds=90,runtimeProbe=false,captureDiagnostics=false,stopOnInputEof=false}){
   if(process.platform!=='win32')fail();
   const systemRoot=process.env.SystemRoot;
   if(!systemRoot)fail();
   const powershell=join(systemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
   return spawn(powershell,['-NoProfile','-NonInteractive','-File',join(here,'plugin-sandbox-launch.ps1'),
     '-NodePath',resolve(node),'-EntryPath',resolve(entry),...(adapter?['-AdapterPath',resolve(adapter)]:[]),
-    '-Seconds',String(seconds),...(runtimeProbe?['-RuntimeProbe']:[])],{windowsHide:true,stdio:['pipe','pipe',captureDiagnostics?'pipe':'inherit'],
+    '-Seconds',String(seconds),...(runtimeProbe?['-RuntimeProbe']:[]),...(stopOnInputEof?['-StopOnInputEof']:[])],{windowsHide:true,stdio:['pipe','pipe',captureDiagnostics?'pipe':'inherit'],
     env:{SystemRoot:systemRoot,LOCALAPPDATA:process.env.LOCALAPPDATA??'',TEMP:process.env.TEMP??'',TMP:process.env.TMP??''}});
 }
 export async function* boundedLines(stream,max=64*1024){
@@ -202,33 +217,88 @@ export async function* boundedLines(stream,max=64*1024){
   }
   if(pending.length)fail();
 }
+// Session driver is separate from Windows launch so EOF/revocation races can
+// be regression-tested with a real ordinary child and loopback HTTP fixtures.
+const stageLog=(phase,fields={})=>console.error('[03h] broker '+phase+' '+JSON.stringify(fields));
+const routeLabels=new Map(Object.entries({
+  '/v1/plugins/register':'register','/v1/plugins/heartbeat':'heartbeat',
+  '/v1/plugins/poll':'poll','/v1/plugins/complete':'complete',
+  '/api/fs/list':'list','/api/fs/get':'get'
+}));
+const routeLabel=route=>routeLabels.get(route)??'rejected';
+export async function runBrokerSession(child,broker,log=stageLog){
+  let spawnFailed=false,pipeFailed=false,closing=false,reason='worker_stdout_eof';
+  let count=0;
+  const started=Date.now();
+  const closed=new Promise(resolve=>{
+    child.once('error',()=>{spawnFailed=true;log('launcher_error')});
+    // close, not exit: wait for the stdio handles to close as well.
+    child.once('close',(code,signal)=>resolve({code,signal,spawnFailed}));
+  });
+  child.stdin.on('error',()=>{pipeFailed=true});
+  function send(o){
+    const s=JSON.stringify(o);if(Buffer.byteLength(s)>512*1024)fail();
+    return new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{reject(Error('broker pipe write deadline'));child.stdin.destroy()},4000);
+      try{child.stdin.write(s+'\n',err=>{
+        clearTimeout(timer);if(err)reject(err);else resolve();
+      })}catch(e){clearTimeout(timer);reject(e)}
+    });
+  }
+  function closeInput(why){
+    if(closing)return;
+    closing=true;reason=why;
+    log('input_close_requested',{reason});
+    if(!child.stdin.destroyed)child.stdin.end();
+  }
+  let protocolFailed=false;
+  try{
+    await send(broker.publicBoot);
+    log('bootstrap_sent');
+    for await(const msg of boundedLines(child.stdout)){
+      if(!exact(msg,['kind','route','body'])||msg.kind!=='request'||typeof msg.route!=='string')fail();
+      // Still drain stdout after EOF, but never forward a new operation.
+      if(closing)continue;
+      const route=routeLabel(msg.route);
+      const seq=++count;
+      // Bounded redacted progress: no paths, tokens, request or reply bodies.
+      const trace=seq<=24||(seq<=10000&&seq%100===0);
+      if(trace)log('request_begin',{seq,route});
+      let response;
+      try{response={kind:'response',ok:true,data:await broker.call(msg.route,msg.body)}}
+      catch{response={kind:'response',ok:false}}
+      if(trace)log('request_end',{seq,route,ok:response.ok});
+      if(broker.revoked){
+        log('authorization_lost',{seq,route});
+        // Keep the existing protocol: final negative response, then EOF.
+        // EOF is an actual native shutdown trigger in the worker launcher.
+        try{await send(response)}finally{closeInput('prism_authorization_lost')}
+      }else await send(response);
+    }
+  }catch{
+    protocolFailed=true;
+    log('session_error',{phase:closing?'shutdown':'protocol'});
+    closeInput('session_error');
+  }finally{closeInput('worker_stdout_eof')}
+  const result=await closed;
+  const final={...result,reason,revoked:broker.revoked,protocolFailed,pipeFailed,elapsedMs:Date.now()-started};
+  log('launcher_closed',final);
+  return final;
+}
 async function main(){
   if(process.argv.length!==4||process.argv[2]!=='--integration-test'||process.platform!=='win32')fail();
   const root=resolve(process.argv[3]);
   const chunks=[];let n=0;
+  // This EOF only delimits the Rust bootstrap; it is NOT a shutdown signal.
   for await(const c of process.stdin){n+=c.length;if(n>65536)fail();chunks.push(c)}
   const boot=JSON.parse(Buffer.concat(chunks).toString('utf8'));
   const broker=makeBroker(boot);
+  stageLog('bootstrap_received');
   const child=launchSandbox({entry:join(root,'src','sandbox-worker.mjs'),
-      adapter:join(root,'src','sandbox-adapter.mjs')});
-  // Never force-kill the launcher as a normal shutdown path; EOF lets its job
-  // exit. Its 90-second deadline is an additional fail-closed bound.
-  const exit=new Promise((resolve,reject)=>{child.once('error',reject);child.once('exit',(code)=>resolve(code))});
-  child.stdin.on('error',()=>{});
-  const send=o=>{
-    const s=JSON.stringify(o);if(Buffer.byteLength(s)>512*1024)fail();
-    child.stdin.write(s+'\n');
-  };
-  try{
-    send(broker.publicBoot);
-    for await(const msg of boundedLines(child.stdout)){
-      if(!exact(msg,['kind','route','body'])||msg.kind!=='request'||typeof msg.route!=='string')fail();
-      try{send({kind:'response',ok:true,data:await broker.call(msg.route,msg.body)})}
-      catch{send({kind:'response',ok:false})}
-    }
-  }finally{child.stdin.end()}
-  const code=await exit;
-  if(code!==0)process.exitCode=1;
+      adapter:join(root,'src','sandbox-adapter.mjs'),stopOnInputEof:true});
+  const r=await runBrokerSession(child,broker);
+  // Never turn a forced stop, protocol failure, signal or child error into success.
+  if(r.code!==0||r.signal||r.spawnFailed||r.protocolFailed||r.pipeFailed)process.exitCode=1;
 }
 if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url)
   main().catch(()=>{console.error('Plugin broker stopped (redacted)');process.exitCode=1});

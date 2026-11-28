@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import http from 'node:http';
 import {spawn,spawnSync} from 'node:child_process';
 import {Readable} from 'node:stream';
 import {constants as fsConstants} from 'node:fs';
@@ -9,7 +10,7 @@ import os from 'node:os';
 import fs from 'node:fs/promises';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {makeBroker,launchSandbox,boundedLines} from './plugin-broker.mjs';
+import {makeBroker,launchSandbox,boundedLines,runBrokerSession} from './plugin-broker.mjs';
 const here=fileURLToPath(new URL('.',import.meta.url));
 const id='2f81a108-1234-4ace-8d11-91ffe1234567';
 const boot={port:1234,token:'a'.repeat(64),plugin_id:'cloud',version:'0.3.0-test',
@@ -458,4 +459,137 @@ test('Windows actual AppContainer denies fixture file, ambient secret, direct so
   assert.equal(report.failed.length,0,`Isolation checks failed: ${report.failed.join(', ')}`);
   assert.equal(report.summary.ok,true,'Fixture reported failed isolation');
   assert.equal(report.status.code,0,'Fixture or launcher exited nonzero');
+});
+
+
+// STAGE-03H: trusted authorization loss is a shutdown trigger, not a
+// worker-controlled message. Exercise real HTTP and real child stdio.
+const registerBody={plugin_id:'cloud',version:boot.version,protocol:1,capabilities:['resolve','list','refresh']};
+async function httpFixture(t,handle){
+  const calls=[];
+  const server=http.createServer((req,res)=>{
+    req.resume();req.on('end',()=>{
+      calls.push(req.url);
+      const [status,data]=handle(req.url);
+      res.writeHead(status,{'Content-Type':'application/json'});
+      res.end(data===undefined?'':JSON.stringify(data));
+    });
+  });
+  await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve)});
+  t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections?.()}));
+  return {port:server.address().port,calls};
+}
+const requestFrame=(route,body)=>({kind:'request',route,body});
+const WORKER_EOF_FIXTURE=`
+import {createInterface} from 'node:readline';
+const rl=createInterface({input:process.stdin});
+let state=0;
+const send=x=>process.stdout.write(JSON.stringify(x)+'\\n');
+rl.on('line',line=>{
+  const msg=JSON.parse(line);
+  if(state===0&&msg.kind==='bootstrap'){
+    state=1;send(${JSON.stringify(requestFrame('/v1/plugins/register',registerBody))});
+  }else if(state===1&&msg.kind==='response'&&msg.ok===true){
+    state=2;send(${JSON.stringify(requestFrame('/v1/plugins/heartbeat',{plugin_id:'cloud'}))});
+  }else if(state===2&&msg.kind==='response'&&msg.ok===false){
+    state=3;
+    // Deliberately do not close readline. Old broker waits on stdout forever.
+    // Try another request to prove a revoked broker never forwards it.
+    send(${JSON.stringify(requestFrame('/v1/plugins/poll',{plugin_id:'cloud'}))});
+  }else{state=-1;rl.close();}
+});
+rl.on('close',()=>{process.exitCode=state===3?1:7;});
+`;
+
+test('03h revocation closes a real child pipe and waits for launcher close',{timeout:15000},async t=>{
+  const ipc=await httpFixture(t,route=>route.endsWith('/register')?[200,{ok:true}]:[401]);
+  const upstream=await httpFixture(t,()=>[500]);
+  const broker=makeBroker({...boot,port:ipc.port,config:{...boot.config,port:upstream.port}});
+  const child=spawn(process.execPath,['--input-type=module','--eval',WORKER_EOF_FIXTURE],{stdio:['pipe','pipe','ignore']});
+  t.after(()=>{if(child.exitCode===null&&child.signalCode===null)child.kill()});
+  // Test-only watchdog so a regression cannot strand the ordinary fixture.
+  const timer=setTimeout(()=>child.kill(),8000);
+  t.after(()=>clearTimeout(timer));
+  const events=[];
+  const result=await runBrokerSession(child,broker,(phase,fields)=>events.push({phase,fields}));
+  assert.equal(result.code,1,'fixture must observe negative response and actual EOF');
+  assert.equal(result.signal,null);
+  assert.equal(result.spawnFailed,false);
+  assert.equal(result.pipeFailed,false);
+  assert.equal(result.protocolFailed,false);
+  assert.equal(result.revoked,true);
+  assert.equal(result.reason,'prism_authorization_lost');
+  assert.deepEqual(ipc.calls,['/v1/plugins/register','/v1/plugins/heartbeat']);
+  assert.deepEqual(upstream.calls,[]);
+  assert.ok(events.some(e=>e.phase==='authorization_lost'));
+  assert.equal(events.at(-1).phase,'launcher_closed');
+});
+
+test('03h only registered Prism authorization loss is terminal, not OpenList or transient HTTP errors',{timeout:15000},async t=>{
+  let status=500;
+  const ipc=await httpFixture(t,route=>{
+    if(route.endsWith('/register'))return [200,{ok:true}];
+    if(route.endsWith('/poll'))return [200,{id,operation:{method:'resolve',url:'openlist:///fixture/file.bin'}}];
+    return [status];
+  });
+  const upstream=await httpFixture(t,()=>[401]);
+  const broker=makeBroker({...boot,port:ipc.port,config:{...boot.config,port:upstream.port}});
+  await broker.call('/v1/plugins/register',registerBody);
+  await assert.rejects(broker.call('/v1/plugins/heartbeat',{plugin_id:'cloud'}));
+  assert.equal(broker.revoked,false);
+  await broker.call('/v1/plugins/poll',{plugin_id:'cloud'});
+  await assert.rejects(broker.call('/api/fs/get',{path:'/fixture/file.bin',refresh:false}));
+  assert.equal(broker.revoked,false);
+  status=403;
+  await assert.rejects(broker.call('/v1/plugins/heartbeat',{plugin_id:'cloud'}));
+  assert.equal(broker.revoked,true);
+  const before=ipc.calls.length;
+  await assert.rejects(broker.call('/v1/plugins/poll',{plugin_id:'cloud'}));
+  await assert.rejects(broker.call('/api/fs/get',{path:'/fixture/file.bin',refresh:false}));
+  assert.equal(ipc.calls.length,before);
+  assert.equal(upstream.calls.length,1);
+  // A rejected initial registration is never reported as a completed session.
+  const denied=await httpFixture(t,()=>[401]);
+  const notRegistered=makeBroker({...boot,port:denied.port,config:{...boot.config,port:upstream.port}});
+  await assert.rejects(notRegistered.call('/v1/plugins/register',registerBody));
+  assert.equal(notRegistered.revoked,false);
+});
+
+test('03h Windows worker EOF guard reaps non-cooperative Job with nonzero status',
+  {skip:process.platform!=='win32',timeout:120000},async t=>{
+  const dir=await fs.mkdtemp(join(os.tmpdir(),'prism-03h-eof-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const entry=join(dir,'entry.mjs');
+  await fs.writeFile(entry,`process.stdin.resume();
+process.stdin.on('end',()=>process.stdout.write('{"kind":"eof"}\\n'));
+setInterval(()=>{},1000);
+process.stdout.write('{"kind":"ready"}\\n');
+`);
+  const child=launchSandbox({entry,seconds:45,captureDiagnostics:true,stopOnInputEof:true});
+  const close=new Promise(resolve=>{
+    child.once('error',()=>resolve({code:null,signal:null}));
+    child.once('close',(code,signal)=>resolve({code,signal}));
+  });
+  child.stdin.on('error',()=>{});
+  const stderr=(async()=>{
+    const chunks=[];let n=0;
+    for await(const b of child.stderr){n+=b.length;if(n<=256*1024)chunks.push(b)}
+    assert.ok(n<=256*1024,'launcher diagnostic cap');
+    return Buffer.concat(chunks).toString('utf8');
+  })();
+  const seen=[];
+  for await(const msg of boundedLines(child.stdout)){
+    seen.push(msg.kind);
+    if(msg.kind==='ready')child.stdin.end();
+  }
+  const [result,diagnostics]=await Promise.all([close,stderr]);
+  assert.equal(await nativeGuardReport(Readable.from([diagnostics])),true);
+  assert.deepEqual(seen,['ready','eof']);
+  assert.match(diagnostics,/\[sandbox\] worker_input_closed eof=True grace_ms=2000/);
+  assert.match(diagnostics,/\[sandbox\] worker_shutdown_forced=true/);
+  assert.match(diagnostics,/\[sandbox\] worker_process_signaled=true input_task_completed=True forced=True/);
+  assert.match(diagnostics,/\[sandbox\] worker_output_drained=true/);
+  assert.match(diagnostics,/\[sandbox\] child_exit=1(?:\r?\n|$)/);
+  assert.equal(result.code,1,'forced stop must be reported as failure');
+  assert.equal(result.signal,null);
 });

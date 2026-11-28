@@ -1,10 +1,11 @@
-# STAGE-03G: preserve 03F launcher and audit AppContainer loopback exemptions.
+# STAGE-03H: preserve 03G isolation; bound worker-only EOF shutdown.
 # Invoke only with an audited runtime and entry point. RuntimeProbe is fixed CI code.
 param([Parameter(Mandatory=$true)][string]$NodePath,
       [Parameter(Mandatory=$true)][string]$EntryPath,
       [string]$AdapterPath='',
       [ValidateRange(1,120)][int]$Seconds=90,
-      [switch]$RuntimeProbe)
+      [switch]$RuntimeProbe,
+      [switch]$StopOnInputEof)
 $ErrorActionPreference='Stop'
 if($PSVersionTable.PSEdition -ne 'Desktop'){throw 'Use Windows PowerShell 5.1 for this launcher'}
 Add-Type -TypeDefinition @'
@@ -17,6 +18,7 @@ using System.Text;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Threading.Tasks;
+using System.Diagnostics;
 using Microsoft.Win32.SafeHandles;
 
 public static class PrismSandboxLauncher
@@ -429,11 +431,13 @@ public static class PrismSandboxLauncher
         // Exactly the stage-02C proven environment keys; no parent secrets.
         return Marshal.StringToHGlobalUni("LOCALAPPDATA="+local+"\0SystemRoot="+root+"\0\0");
     }
-    static void CopyInput(Stream input,Stream output) {
+    static bool CopyInput(Stream input,Stream output) {
         try{
             byte[] buffer=new byte[4096];int n;
             while((n=input.Read(buffer,0,buffer.Length))!=0){output.Write(buffer,0,n);output.Flush();}
-        }catch(IOException){}finally{output.Dispose();}
+            return true; // actual parent pipe EOF
+        }catch(IOException){return false;}
+        finally{output.Dispose();}
     }
     static int CopyOutput(Stream input,Stream output) {
         byte[] buf=new byte[4096];int total=0,n;
@@ -498,9 +502,10 @@ public static class PrismSandboxLauncher
 
     // Trusted caller supplies the exact runtime and audited source files.
     // No arbitrary shell commands or plugin-controlled paths.
-    public static int Run(string node,string entry,string adapter,int seconds,bool runtimeProbe) {
+    public static int Run(string node,string entry,string adapter,int seconds,bool runtimeProbe,bool stopOnInputEof) {
         CheckLayout();
         if(seconds<1||seconds>120)throw new InvalidOperationException("invalid deadline");
+        if(runtimeProbe&&stopOnInputEof)throw new InvalidOperationException("incompatible launch mode");
         string name="PrismSidecar."+Guid.NewGuid().ToString("N");
         IntPtr sid=IntPtr.Zero,attrs=IntPtr.Zero,cv=IntPtr.Zero,env=IntPtr.Zero,handles=IntPtr.Zero,job=IntPtr.Zero;
         IntPtr inRead=IntPtr.Zero,inWrite=IntPtr.Zero,outRead=IntPtr.Zero,outWrite=IntPtr.Zero,errRead=IntPtr.Zero,errWrite=IntPtr.Zero;
@@ -560,8 +565,8 @@ public static class PrismSandboxLauncher
             sx.si.flags=0x100;sx.si.stdin=inRead;sx.si.stdout=outWrite;sx.si.stderr=errWrite;
             env=EnvironmentBlock();
             StringBuilder cmd=LaunchCommand(image,entryPath,runtimeProbe);
-            Log("revision=stage-03g launch_mode="+(runtimeProbe?"runtime_eval":"staged_esm")+
-                " preserve_symlinks=true preserve_symlinks_main=true");
+            Log("revision=stage-03h launch_mode="+(runtimeProbe?"runtime_eval":"staged_esm")+
+                " preserve_symlinks=true preserve_symlinks_main=true worker_eof_stop="+stopOnInputEof);
             ok=CreateProcessW(image,cmd,IntPtr.Zero,IntPtr.Zero,true,
                 BASE_FLAGS|CREATE_NO_WINDOW,env,staging,ref sx,out pi);
             error=Marshal.GetLastWin32Error();Need(ok,error,"CreateProcessW(suspended)");
@@ -572,26 +577,47 @@ public static class PrismSandboxLauncher
             Drop(ref inRead);Drop(ref outWrite);Drop(ref errWrite);
             input=Own(ref inWrite,FileAccess.Write);output=Own(ref outRead,FileAccess.Read);errors=Own(ref errRead,FileAccess.Read);
             // Separate streams; only fixed error tags/counts reach host stderr.
-            Task inTask=Task.Run(()=>CopyInput(Console.OpenStandardInput(),input));
+            Task<bool> inTask=Task.Run(()=>CopyInput(Console.OpenStandardInput(),input));
             Task<int> outTask=Task.Run(()=>CopyOutput(output,Console.OpenStandardOutput()));
             Task errTask=Task.Run(()=>CaptureStderr(errors));
             uint previous=ResumeThread(pi.thread);
             error=Marshal.GetLastWin32Error();Need(previous==1,error,"ResumeThread after verification");
             var deadline=DateTime.UtcNow.AddSeconds(seconds);
+            var clock=Stopwatch.StartNew();
+            long eofAt=-1,forcedAt=-1;
             for(;;){
                 uint result=WaitForSingleObject(pi.process,100);
                 error=Marshal.GetLastWin32Error();
                 if(result==0){exited=true;break;}
                 if(result!=258)Need(false,error,"WaitForSingleObject");
-                if(outTask.IsFaulted||errTask.IsFaulted||DateTime.UtcNow>=deadline)throw new InvalidOperationException("sandbox timeout/output violation");
+                if(outTask.IsFaulted||errTask.IsFaulted||inTask.IsFaulted||DateTime.UtcNow>=deadline)
+                    throw new InvalidOperationException("sandbox timeout/output violation");
+                // Probe/denial tests use EOF to delimit input and must not be
+                // stopped here. Only the broker's long-lived worker opts in.
+                if(stopOnInputEof&&inTask.IsCompleted&&eofAt<0){
+                    eofAt=clock.ElapsedMilliseconds;
+                    Log("worker_input_closed eof="+inTask.Result+" grace_ms=2000");
+                }
+                if(eofAt>=0&&forcedAt<0&&clock.ElapsedMilliseconds-eofAt>=2000){
+                    // Terminate the verified Job, not the wrapper. A forced
+                    // stop is nonzero and never substitutes for normal exit.
+                    Checked(TerminateJobObject(job,1),"TerminateJobObject(worker input closed)");
+                    forcedAt=clock.ElapsedMilliseconds;
+                    Log("worker_shutdown_forced=true");
+                }
+                if(forcedAt>=0&&clock.ElapsedMilliseconds-forcedAt>=5000)
+                    throw new InvalidOperationException("worker shutdown reap timeout");
             }
-            if(!outTask.Wait(5000)||!errTask.Wait(5000))throw new InvalidOperationException("sandbox pipe drain failed");
+            Log("worker_process_signaled=true input_task_completed="+inTask.IsCompleted+
+                " forced="+(forcedAt>=0));
+            if(!Task.WaitAll(new Task[]{outTask,errTask},5000))throw new InvalidOperationException("sandbox pipe drain failed");
+            Log("worker_output_drained=true");
             Log("child_stdout_bytes="+outTask.Result);
             uint exitCode;Checked(GetExitCodeProcess(pi.process,out exitCode),"GetExitCodeProcess");
             Log("child_exit="+exitCode);
             VerifyNoLoopbackExemption(sid,"after_exit");
             Log("loopback_policy_verified=true");
-            return unchecked((int)exitCode);
+            return forcedAt>=0?1:unchecked((int)exitCode);
         }finally{
             try{
                 if(pi.process!=IntPtr.Zero&&!exited){
@@ -621,7 +647,7 @@ public static class PrismSandboxLauncher
 
 '@
 try {
-    $code=[PrismSandboxLauncher]::Run($NodePath,$EntryPath,$AdapterPath,$Seconds,[bool]$RuntimeProbe)
+    $code=[PrismSandboxLauncher]::Run($NodePath,$EntryPath,$AdapterPath,$Seconds,[bool]$RuntimeProbe,[bool]$StopOnInputEof)
     exit $code
 } catch {
     # Log wrapper and inner error types/codes only, never arbitrary messages.
