@@ -109,6 +109,16 @@ fn random_token() -> String {
     hex::encode(bytes)
 }
 
+#[cfg(windows)]
+#[path = "ipc_private_windows.rs"]
+mod private_windows;
+
+#[cfg(windows)]
+fn write_info(path: &Path, info: &IpcInfo) -> std::io::Result<()> {
+    private_windows::write_private(path, &serde_json::to_vec_pretty(info)?)
+}
+
+#[cfg(not(windows))]
 fn write_info(path: &Path, info: &IpcInfo) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
