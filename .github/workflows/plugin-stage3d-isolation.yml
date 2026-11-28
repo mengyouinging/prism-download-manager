@@ -1,0 +1,69 @@
+name: Prism plugin stage 3d isolation
+on:
+  push:
+    branches: [feat/plugin-framework-cloud-v1]
+    paths:
+      - '.github/workflows/plugin-stage3d-isolation.yml'
+      - 'scripts/plugin-broker.mjs'
+      - 'scripts/plugin-sandbox*.mjs'
+      - 'scripts/plugin-sandbox-launch.ps1'
+      - 'crates/prism-core/tests/cloud_worker_sandbox_stage3d.rs'
+      - 'crates/prism-core/src/ipc.rs'
+      - 'crates/prism-core/src/ipc_private_windows.rs'
+      - 'scripts/apply-plugin-stage3d.mjs'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sandbox:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: Verify private IPC writer is wired
+        shell: pwsh
+        run: |
+          if(-not (Select-String -Quiet -SimpleMatch 'private_windows::write_private' 'crates/prism-core/src/ipc.rs')) {
+            throw 'Apply stage 3D wiring before committing'
+          }
+      - name: Broker policy and actual sandbox denial checks
+        run: node --test scripts/plugin-sandbox.test.mjs
+      - uses: actions/checkout@v5
+        with:
+          repository: mengyouinging/prism-cloud-plugins
+          ref: main
+          path: cloud-stage3d
+          persist-credentials: false
+      - name: Verify source identity
+        shell: pwsh
+        run: |
+          $expected=@{
+            'src/sandbox-worker.mjs'='2f8e764e6efa1c6b31b303e3b8046c37deee36754105cf34fa451041fe97ab16'
+            'src/sandbox-adapter.mjs'='f478c8d6df6f44b79bcfba6b1fed59a07dd5f838d81d666098bc0e960b0a7883'
+          }
+          foreach($item in $expected.GetEnumerator()){
+            $actual=(Get-FileHash ("cloud-stage3d/"+$item.Key) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if($actual -ne $item.Value){throw "Unexpected cloud source: $($item.Key)"}
+          }
+          Write-Host "cloud_revision=$((git -C cloud-stage3d rev-parse HEAD).Trim())"
+      - name: Cloud tests and packaging
+        working-directory: cloud-stage3d
+        shell: pwsh
+        run: |
+          npm test
+          if($LASTEXITCODE -ne 0){throw 'Cloud tests failed'}
+          python scripts/package.py
+          if($LASTEXITCODE -ne 0){throw 'Cloud packaging failed'}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: AppContainer worker over existing Prism IPC
+        shell: pwsh
+        run: |
+          $env:PRISM_CLOUD_ROOT=(Resolve-Path cloud-stage3d).Path
+          $env:PRISM_BROKER_SCRIPT=(Resolve-Path scripts/plugin-broker.mjs).Path
+          cargo test --locked -p prism-core --test cloud_worker_sandbox_stage3d -- --ignored --nocapture
+          if($LASTEXITCODE -ne 0){throw 'Sandbox IPC integration failed'}
