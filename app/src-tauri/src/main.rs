@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod plugin_settings;
 mod i18n;
 mod integration;
 #[cfg(target_os = "linux")]
@@ -175,6 +176,14 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::bootstrap,
+            plugin_settings::plugin_catalog_status,
+            plugin_settings::plugin_catalog_preferences,
+            plugin_settings::plugin_catalog_stage,
+            plugin_settings::plugin_catalog_rollback,
+            plugin_settings::plugin_catalog_open_inbox,
+            plugin_settings::plugin_catalog_check_release,
+            plugin_settings::plugin_idm_scan,
+            plugin_settings::plugin_idm_open,
             commands::update_settings,
             commands::toggle_speed_limiter,
             commands::add_url,
