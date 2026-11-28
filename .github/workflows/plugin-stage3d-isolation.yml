@@ -1,3 +1,4 @@
+# CI-only: Stage 04A final revalidation after 323f701
 name: Prism plugin stage 3d isolation
 on:
   push:
