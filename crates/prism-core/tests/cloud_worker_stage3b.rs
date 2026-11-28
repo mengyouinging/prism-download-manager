@@ -1,3 +1,4 @@
+// Trigger-only change: re-run stage-3b integration after cloud main was fixed to stage-3b bytes; no test logic changed.
 // Stage 3B: actual cloud repository worker over the existing Prism IPC.
 // CI fixture only. Never launch a real user's plugin or use account credentials.
 use axum::{Json, Router, extract::State, http::{HeaderMap, StatusCode}, routing::post};
