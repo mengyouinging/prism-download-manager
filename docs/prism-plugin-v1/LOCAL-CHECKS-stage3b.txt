@@ -1,0 +1,3 @@
+PASS: workflow YAML parsed, read-only permissions, 3 exact cloud source hashes.
+NOT RUN: Rust compilation, actual cross-repository IPC test on Windows, GUI,
+         production AppContainer launch/egress, actual file download/change_url.
