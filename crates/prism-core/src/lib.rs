@@ -18,6 +18,7 @@ pub mod media;
 pub mod model;
 pub mod paths;
 pub mod platform;
+pub mod plugin;
 mod rt;
 pub mod scheduler;
 pub mod settings;
