@@ -83,6 +83,11 @@ impl OpenListAuthorization {
         Ok(Self(secret))
     }
     pub(super) fn wire(&self) -> &str { self.0.text() }
+    #[cfg(windows)]
+    pub(super) fn valid_authenticated(&self) -> bool {
+        let bytes=self.0.0.as_slice();
+        bytes.len()>=16 && (!bytes.get(..7).is_some_and(|s|s.eq_ignore_ascii_case(b"Bearer ")) || bytes.len()>=23)
+    }
 }
 // Reserved host-side per-drive storage. Not interpreted, sent to the worker,
 // or used as OpenList authorization. Actual upstream login is out of scope.
@@ -100,9 +105,54 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::Vault;
 
-// Host-provisioned OpenList account policy. One drive per grant; mount and
-// operation lists are positive allowlists. The service UUID is a local
-// configuration identity, not authentication of a plaintext HTTP peer.
+// 04B-03B-02: independently provisioned, host-only endpoint authority.
+// A DPAPI record with no endpoint authority can be read for explicit removal,
+// but cannot start an installed session or be silently upgraded.
+#[cfg(windows)]
+#[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EndpointTrust {
+    pub(crate) account_id: uuid::Uuid,
+    pub(crate) service_id: uuid::Uuid,
+    pub(crate) drive: Drive,
+    pub(crate) mount_roots: Vec<String>,
+    pub(crate) ca_pem: String,
+    pub(crate) leaf_sha256: String,
+}
+#[cfg(windows)]
+fn canonical_mount(p: &str) -> bool {
+    p.len() <= 1024 && p.starts_with('/') && p != "/" &&
+        p[1..].split('/').all(|s| !s.is_empty() && s.bytes().all(|b|
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'))
+}
+#[cfg(windows)]
+fn mount_overlap(a: &str, b: &str) -> bool {
+    a == b || a.strip_prefix(b).is_some_and(|s| s.starts_with('/')) ||
+        b.strip_prefix(a).is_some_and(|s| s.starts_with('/'))
+}
+#[cfg(windows)]
+fn canonical_mounts(mounts: &[String]) -> bool {
+    !mounts.is_empty() && mounts.len() <= 32 &&
+        mounts.iter().all(|s| canonical_mount(s)) &&
+        mounts.iter().enumerate().all(|(i,a)|
+            mounts[..i].iter().all(|b| !mount_overlap(a,b)))
+}
+#[cfg(windows)]
+impl EndpointTrust {
+    fn valid(&self) -> bool {
+        let pem = self.ca_pem.trim();
+        self.account_id != uuid::Uuid::nil() && self.service_id != uuid::Uuid::nil()
+            && canonical_mounts(&self.mount_roots)
+            && self.ca_pem.len() <= 8192 && self.ca_pem.is_ascii()
+            && pem.starts_with("-----BEGIN CERTIFICATE-----")
+            && pem.ends_with("-----END CERTIFICATE-----")
+            && pem.matches("-----BEGIN").count() == 1 && pem.matches("-----END").count() == 1
+            && self.leaf_sha256.len() == 64
+            && self.leaf_sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+}
+
+// Host-provisioned account policy, not an upstream assertion of mount ownership.
 #[cfg(windows)]
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -114,6 +164,8 @@ pub(crate) struct AccountPolicy {
     pub(crate) operations: Vec<super::Capability>,
     pub(crate) allowed_hosts: Vec<String>,
     pub(crate) ttl_seconds: u64,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub(crate) endpoint: Option<EndpointTrust>,
 }
 #[cfg(windows)]
 impl AccountPolicy {
@@ -140,7 +192,47 @@ impl AccountPolicy {
             || (self.operations.contains(&super::Capability::Refresh) && !self.operations.contains(&super::Capability::Resolve)) {
             return Err(Error::Invalid);
         }
+        if let Some(trust) = &self.endpoint {
+            if !trust.valid() || trust.service_id != self.service_id || trust.drive != self.drive
+                || !canonical_mounts(&self.mounts)
+                || !self.mounts.iter().all(|m| trust.mount_roots.contains(m)) {
+                return Err(Error::Invalid);
+            }
+        }
         Ok(())
+    }
+
+    pub(super) fn validate_authenticated(&self, account: OpenListAccount) -> Result<()> {
+        self.validate()?;
+        if self.endpoint.as_ref().is_none_or(|e| e.account_id != account.0) {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+
+    // Updating an account rotates its secret or narrows its authority. Trust
+    // anchor replacement, rebind, or expansion requires explicit removal
+    // followed by host reprovisioning (no implicit legacy migration).
+    pub(super) fn permits_update(&self, next: &Self) -> bool {
+        self.endpoint.is_some() && self.endpoint == next.endpoint &&
+            self.service_id == next.service_id && self.port == next.port && self.drive == next.drive
+            && next.ttl_seconds <= self.ttl_seconds
+            && next.mounts.iter().all(|m| self.mounts.contains(m))
+            && next.operations.iter().all(|c| self.operations.contains(c))
+            && next.allowed_hosts.iter().all(|h| self.allowed_hosts.contains(h))
+    }
+
+    // Do not silently assign overlapping mount authorities to different
+    // accounts at the same local endpoint, even under a different UUID.
+    pub(super) fn conflicts(&self, other: &Self) -> bool {
+        if self.port != other.port && self.service_id != other.service_id {
+            return self.endpoint.as_ref().zip(other.endpoint.as_ref())
+                .is_some_and(|(a,b)| a.leaf_sha256==b.leaf_sha256);
+        }
+        let (Some(a), Some(b)) = (&self.endpoint, &other.endpoint) else { return true; };
+        self.port != other.port || self.service_id != other.service_id
+            || a.ca_pem != b.ca_pem || a.leaf_sha256 != b.leaf_sha256
+            || a.mount_roots.iter().any(|m| b.mount_roots.iter().any(|n| mount_overlap(m,n)))
     }
 }
 #[cfg(windows)]
@@ -163,6 +255,9 @@ impl AccountPolicy {
     }
 }
 
+#[cfg(all(test,windows))]
+const TEST_ENDPOINT_CA: &str = "-----BEGIN CERTIFICATE-----\nMIIC7DCCAdSgAwIBAgICA+gwDQYJKoZIhvcNAQELBQAwJTEjMCEGA1UEAwwaUHJp\nc20gc3ludGhldGljIENJIG9ubHkgQ0EwHhcNMjAwMTAxMDAwMDAwWhcNNDAwMTAx\nMDAwMDAwWjAlMSMwIQYDVQQDDBpQcmlzbSBzeW50aGV0aWMgQ0kgb25seSBDQTCC\nASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAKN/i3/aVaPdQ0rBeCDlSG/7\njmY/xqZ4PS8PJfyveyzTwvCf8qof2Z8g2vH0kC+JuFmLxuBkQJ8MZxLERIfHFAJq\nX8rWdyKEM7ERApbZebUFkJPR7yOKVYciqzY1YTGELW9WNVTkOPKttJEtmU7t7MYh\nFmvL0HJoT1LS7sBV5Xb+OCdFBj616fb+CtyCNAh+V8XehX4hs8f4dF5uoFVJ/AHI\niDBHgpCooQXreOU34WCQ9x56mxXXz/6XbAMGhSSWkWJ4s42CUhJbwRF0uFu0lEQ0\n9Uj7Ww0rj+vP+B86pNegW6inQANtOvuEsuolqCNtlGrfhyXFMIauNd3uJi0wzr8C\nAwEAAaMmMCQwEgYDVR0TAQH/BAgwBgEB/wIBADAOBgNVHQ8BAf8EBAMCAQYwDQYJ\nKoZIhvcNAQELBQADggEBAAtjN8q6YLYlscHGA6Va3+ZvoSxBbCtA3WAUiQ4T6dWa\npGX+BKI6xALATvbnAoly+fuyjSGxWyzUiYANdrmeS8PeYry9vf86s8Qf15weNbgm\n5/055BeCAh208dFv1H/+4hN9frNDCzZMgUVDzbGRsXSY9tLf0Kwm5oDtNYOaarhc\nSq3RhcuAcuADyTmOBazXw3OkrXX552jDjarxnotnuRtZNPKelzWJv8BfeXsNAe/E\nsqv1phOv9cmUHBCmBee9Rk3/iR4q92oj636WU5PXca+Ux6E5igwvggrc+X5jbb39\nGzSG6hVpT31J+aaq8H+QSWBiRXAvphUxhP6/aFXTkS4=\n-----END CERTIFICATE-----\n";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,6 +279,39 @@ mod tests {
         assert!(OpenListAuthorization::new("中".into()).is_err());
         assert!(OpenListAuthorization::new("a".repeat(MAX_SECRET+1)).is_err());
         assert!(DriveCredential::new(vec![]).is_err());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn endpoint_authority_cannot_be_expanded_or_rebound() {
+        let account = OpenListAccount(uuid::Uuid::new_v4());
+        let service = uuid::Uuid::new_v4();
+        let mut p = AccountPolicy {
+            service_id:service, port:5244, drive:Drive::Baidu, mounts:vec!["/fixture".into()],
+            operations:vec![super::super::Capability::List], allowed_hosts:vec![], ttl_seconds:60,
+            endpoint:None,
+        };
+        assert!(p.validate_authenticated(account).is_err());
+        p.endpoint=Some(EndpointTrust{account_id:account.0,service_id:service,drive:Drive::Baidu,
+            mount_roots:vec!["/fixture".into()],
+            ca_pem:TEST_ENDPOINT_CA.into(),
+            leaf_sha256:"a".repeat(64)});
+        assert!(p.validate_authenticated(account).is_ok());
+        assert!(p.validate_authenticated(OpenListAccount(uuid::Uuid::new_v4())).is_err());
+        let mut q=p.clone();q.ttl_seconds=30;assert!(p.permits_update(&q));
+        q.ttl_seconds=61;assert!(!p.permits_update(&q));
+        q=p.clone();q.mounts=vec!["/fixture/extra".into()];assert!(q.validate().is_err());
+        q=p.clone();q.endpoint.as_mut().unwrap().mount_roots.push("/fixture/extra".into());assert!(q.validate().is_err());
+        q=p.clone();q.mounts=vec!["/Fixture".into()];assert!(q.validate().is_err());
+        q=p.clone();q.endpoint.as_mut().unwrap().leaf_sha256="b".repeat(64);assert!(!p.permits_update(&q));
+        q=p.clone();q.endpoint.as_mut().unwrap().account_id=uuid::Uuid::new_v4();assert!(p.conflicts(&q));
+        q.mounts=vec!["/another".into()];q.endpoint.as_mut().unwrap().mount_roots=q.mounts.clone();
+        assert!(!p.conflicts(&q));
+        q.port=5245;q.service_id=uuid::Uuid::new_v4();q.endpoint.as_mut().unwrap().service_id=q.service_id;
+        assert!(p.conflicts(&q)); // the same leaf cannot identify unrelated endpoints
+        q.endpoint.as_mut().unwrap().leaf_sha256="c".repeat(64);assert!(!p.conflicts(&q));
+        assert!(!OpenListAuthorization::new("Bearer 123456789".into()).unwrap().valid_authenticated());
+        assert!(OpenListAuthorization::new("Bearer 1234567890123456".into()).unwrap().valid_authenticated());
+        println!("PASS: authenticated account authority and non-expanding policy");
     }
     #[cfg(windows)]
     #[test]
