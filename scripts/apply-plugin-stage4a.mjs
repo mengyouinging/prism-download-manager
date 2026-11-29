@@ -21,7 +21,26 @@ function edit(rel,old,updated){
 const core='crates/prism-core/src/plugin.rs',main='app/src-tauri/src/main.rs',settings='app/src/views/sheets/SettingsSheet.tsx';
 for(const rel of ['crates/prism-core/src/plugin/catalog.rs','crates/prism-core/src/plugin/idm.rs',
 'app/src-tauri/src/plugin_settings.rs','app/src/views/sheets/PluginSettings.tsx'])if(!existsSync(resolve(root,rel)))throw Error(`Missing ${rel}`);
-edit(core,'mod dispatch;','mod dispatch;\npub mod catalog;\npub mod idm;');
+// Check declarations independently: later stages may insert other modules or uses.
+function wireCoreModules(rel){
+  const f=load(rel), lines=f.text.split('\n');
+  const anchors=lines.map((line,i)=>/^mod[ \t]+dispatch[ \t]*;[ \t]*$/.test(line)?i:-1).filter(i=>i>=0);
+  if(anchors.length!==1)throw Error(`Missing or ambiguous dispatch anchor: ${rel}`);
+  const missing=[];
+  for(const name of ['catalog','idm']){
+    const declaration=new RegExp(`^(?:pub(?:\\([^)]*\\))?[ \\t]+)?mod[ \\t]+${name}[ \\t]*;[ \\t]*$`);
+    const publicDeclaration=new RegExp(`^pub[ \\t]+mod[ \\t]+${name}[ \\t]*;[ \\t]*$`);
+    const matches=lines.filter(line=>declaration.test(line));
+    if(matches.length>1 || (matches.length===1 && !publicDeclaration.test(matches[0])))
+      throw Error(`Ambiguous or incompatible ${name} module declaration: ${rel}`);
+    if(matches.length===0)missing.push(`pub mod ${name};`);
+  }
+  if(missing.length){
+    lines.splice(anchors[0]+1,0,...missing);
+    f.text=lines.join('\n');
+  }
+}
+wireCoreModules(core);
 edit(main,'mod commands;','mod commands;\nmod plugin_settings;');
 edit(main,'            commands::bootstrap,',`            commands::bootstrap,
             plugin_settings::plugin_catalog_status,
