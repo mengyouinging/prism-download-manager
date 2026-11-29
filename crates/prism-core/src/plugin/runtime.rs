@@ -842,7 +842,7 @@ mod tests {
             let _ = rx.await;
             End::Unconfirmed
         });
-        runtime.state.lock().await.session = Some(Session { cancel, task, grant:None });
+        runtime.state.lock().await.session = Some(Session { generation:uuid::Uuid::new_v4(), cancel, task, grant:None });
         assert!(tokio::time::timeout(Duration::from_millis(25),runtime.stop()).await.is_err());
         assert!(runtime.state.lock().await.session.is_some());
         tx.send(()).unwrap();
