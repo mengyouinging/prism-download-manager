@@ -10,6 +10,10 @@ on:
       - 'scripts/plugin-sandbox-launch.ps1'
       - 'crates/prism-core/tests/cloud_worker_sandbox_stage3d.rs'
       - 'crates/prism-core/src/ipc.rs'
+      - 'crates/prism-core/src/plugin.rs'
+      - 'crates/prism-core/src/plugin/runtime.rs'
+      - 'crates/prism-core/src/plugin/dispatch.rs'
+      - 'crates/prism-core/src/manager/mod.rs'
       - 'crates/prism-core/src/ipc_private_windows.rs'
       - 'scripts/apply-plugin-stage3d.mjs'
   workflow_dispatch:
@@ -68,3 +72,17 @@ jobs:
           $env:PRISM_BROKER_SCRIPT=(Resolve-Path scripts/plugin-broker.mjs).Path
           cargo test --locked -p prism-core --test cloud_worker_sandbox_stage3d -- --ignored --nocapture
           if($LASTEXITCODE -ne 0){throw 'Sandbox IPC integration failed'}
+      - name: Stage 04B internal lifecycle policy and real Core shutdown
+        shell: pwsh
+        run: |
+          $env:PRISM_CLOUD_ROOT=(Resolve-Path cloud-stage3d).Path
+          $env:PRISM_BROKER_SCRIPT=(Resolve-Path scripts/plugin-broker.mjs).Path
+          $env:PRISM_NODE_EXE=(Get-Command node.exe -ErrorAction Stop).Source
+          cargo test --locked -p prism-core plugin::runtime::tests -- --nocapture
+          if($LASTEXITCODE -ne 0){throw 'Internal lifecycle policy failed'}
+          $result=@(cargo test --locked -p prism-core --lib plugin::runtime::windows::tests::actual_core_supervised_lifecycle -- --ignored --exact --nocapture 2>&1)
+          $exit=$LASTEXITCODE
+          $result | ForEach-Object { Write-Host $_ }
+          if($exit -ne 0 -or -not ($result | Select-String -SimpleMatch 'PASS: actual Core IPC, exclusive grant, digest refusal, AppContainer stop/restart and Core shutdown')) {
+            throw 'Supervised AppContainer lifecycle failed or did not run'
+          }
