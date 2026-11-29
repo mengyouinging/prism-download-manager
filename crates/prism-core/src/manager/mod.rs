@@ -1146,6 +1146,10 @@ impl Core {
     }
 
     pub async fn shutdown(&self) {
+        // The existing desktop quit/restart path stops plugin sessions before
+        // dropping IPC. Never hold the synchronous IPC lock across an await.
+        let plugin_runtime = self.0.ipc.lock().as_ref().map(|s| s.plugin_runtime.clone());
+        if let Some(runtime) = &plugin_runtime { runtime.close(); }
         let ids: Vec<String> = self.0.state.lock().jobs.keys().cloned().collect();
         self.checkpoint().await;
         self.pause_items(&ids);
@@ -1159,6 +1163,11 @@ impl Core {
         self.checkpoint().await;
         if let Some(t) = self.0.torrent.get() {
             t.shutdown().await;
+        }
+        if let Some(runtime) = plugin_runtime
+            && let Some(end) = runtime.stop().await
+            && !end.cleanup_confirmed() {
+            tracing::warn!("plugin broker cleanup unconfirmed; session disabled");
         }
         self.0.ipc.lock().take();
         platform::set_keep_awake(false);
