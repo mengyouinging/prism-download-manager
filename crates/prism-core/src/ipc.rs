@@ -39,6 +39,7 @@ struct AppState {
 pub struct IpcServer {
     pub info: IpcInfo,
     pub plugins: Arc<crate::plugin::PluginRegistry>,
+    pub(crate) plugin_runtime: Arc<crate::plugin::runtime::Runtime>,
     file: PathBuf,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -80,9 +81,11 @@ impl IpcServer {
         };
         write_info(ipc_file, &info)?;
         tracing::info!(port, "ipc server listening");
+        let plugin_runtime = Arc::new(crate::plugin::runtime::Runtime::new(port, plugins.clone()));
         Ok(Self {
             info,
             plugins,
+            plugin_runtime,
             file: ipc_file.to_path_buf(),
             shutdown: Some(tx),
         })
@@ -91,6 +94,8 @@ impl IpcServer {
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
+        // Fallback cancellation when explicit Core shutdown cannot run.
+        self.plugin_runtime.close();
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }

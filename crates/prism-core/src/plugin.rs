@@ -12,6 +12,7 @@ use url::{Host, Url};
 mod dispatch;
 pub mod catalog;
 pub mod idm;
+pub(crate) mod runtime;
 pub use dispatch::{Reply, CallError, ErrorCode};
 #[cfg(test)] mod supervisor;
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -49,6 +50,7 @@ pub enum PluginError {
     ForbiddenUrl,
     Capacity,
     RandomUnavailable,
+    SessionActive,
 }
 
 fn valid_id(s: &str) -> bool {
@@ -174,10 +176,23 @@ impl PluginRegistry {
     /// Called only by a future trusted in-process supervisor after package
     /// approval, verification and isolation. No IPC route issues grants.
     pub fn authorize(&self, manifest: Manifest) -> Result<LaunchGrant, PluginError> {
+        self.authorize_inner(manifest, false)
+    }
+
+    // Only the trusted supervisor uses the exclusive grant path. Existing
+    // fixture callers retain their replacement semantics.
+    pub(super) fn authorize_exclusive(&self, manifest: Manifest) -> Result<LaunchGrant, PluginError> {
+        self.authorize_inner(manifest, true)
+    }
+
+    fn authorize_inner(&self, manifest: Manifest, exclusive: bool) -> Result<LaunchGrant, PluginError> {
         manifest.validate()?;
         let mut sessions = self.sessions.lock();
         let now = Instant::now();
         sessions.retain(|_, s| s.deadline > now);
+        if exclusive && sessions.contains_key(&manifest.id) {
+            return Err(PluginError::SessionActive);
+        }
         if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(&manifest.id) {
             return Err(PluginError::Capacity);
         }
@@ -199,6 +214,16 @@ impl PluginRegistry {
         match sessions.get(plugin_id) {
             Some(s) if s.deadline > Instant::now() && s.registered => PluginStatus::Running,
             Some(s) if s.deadline > Instant::now() => PluginStatus::Starting,
+            _ => PluginStatus::Offline,
+        }
+    }
+
+    pub(super) fn status_grant(&self, plugin_id: &str, token: &str) -> PluginStatus {
+        let sessions = self.sessions.lock();
+        match sessions.get(plugin_id) {
+            Some(s) if s.deadline > Instant::now() && same_token(token, &s.token) => {
+                if s.registered { PluginStatus::Running } else { PluginStatus::Starting }
+            }
             _ => PluginStatus::Offline,
         }
     }
