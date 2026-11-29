@@ -14,6 +14,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use crate::plugin::credentials::BrowserToken;
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -22,7 +23,7 @@ pub trait IpcHandler: Send + Sync + 'static {
     fn handle(&self, message: serde_json::Value) -> BoxFuture<serde_json::Value>;
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct IpcInfo {
     pub port: u16,
     pub token: String,
@@ -30,9 +31,18 @@ pub struct IpcInfo {
     pub version: String,
 }
 
+// The public metadata schema remains compatible with the native host. Do not
+// expose the wire token in assertion/debug logs.
+impl std::fmt::Debug for IpcInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IpcInfo").field("port", &self.port).field("token", &"[redacted]")
+            .field("pid", &self.pid).field("version", &self.version).finish()
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
-    token: Arc<String>,
+    token: Arc<BrowserToken>,
     handler: Arc<dyn IpcHandler>,
 }
 
@@ -51,11 +61,11 @@ impl IpcServer {
         ipc_file: &Path,
         version: &str,
     ) -> std::io::Result<Self> {
-        let token = random_token();
+        let token = Arc::new(BrowserToken::generate().map_err(|_| std::io::Error::other("IPC random source unavailable"))?);
         let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let port = listener.local_addr()?.port();
         let state = AppState {
-            token: Arc::new(token.clone()),
+            token: token.clone(),
             handler,
         };
         let plugins = Arc::new(crate::plugin::PluginRegistry::default());
@@ -75,7 +85,7 @@ impl IpcServer {
         });
         let info = IpcInfo {
             port,
-            token,
+            token: token.wire().to_owned(),
             pid: std::process::id(),
             version: version.to_string(),
         };
@@ -100,27 +110,43 @@ impl Drop for IpcServer {
             let _ = tx.send(());
         }
         // Only remove the file if it is still ours (another instance may have replaced it).
-        if let Ok(text) = std::fs::read_to_string(&self.file)
-            && serde_json::from_str::<IpcInfo>(&text).is_ok_and(|i| i.token == self.info.token)
+        if let Ok(info) = read_info(&self.file)
+            && info.token == self.info.token
         {
             let _ = std::fs::remove_file(&self.file);
         }
     }
 }
 
-fn random_token() -> String {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).expect("OS random source");
-    hex::encode(bytes)
-}
-
 #[cfg(windows)]
 #[path = "ipc_private_windows.rs"]
-mod private_windows;
+pub(crate) mod private_windows;
 
 #[cfg(windows)]
 fn write_info(path: &Path, info: &IpcInfo) -> std::io::Result<()> {
-    private_windows::write_private(path, &serde_json::to_vec_pretty(info)?)
+    let mut bytes = serde_json::to_vec_pretty(info)?;
+    let result = private_windows::write_private(path, &bytes);
+    crate::plugin::credentials::wipe_wire(&mut bytes);
+    result
+}
+
+#[cfg(windows)]
+fn read_info(path: &Path) -> std::io::Result<IpcInfo> {
+    use std::io::Read;
+    let f = private_windows::open_private(path, false)?;
+    let mut bytes = Vec::new();
+    let result = (|| {
+        f.take(65537).read_to_end(&mut bytes)?;
+        if bytes.len() > 65536 { return Err(std::io::Error::other("IPC metadata too large")); }
+        serde_json::from_slice(&bytes).map_err(std::io::Error::other)
+    })();
+    crate::plugin::credentials::wipe_wire(&mut bytes);
+    result
+}
+
+#[cfg(not(windows))]
+fn read_info(path: &Path) -> std::io::Result<IpcInfo> {
+    serde_json::from_slice(&std::fs::read(path)?).map_err(std::io::Error::other)
 }
 
 #[cfg(not(windows))]
@@ -163,11 +189,7 @@ fn authorized(state: &AppState, headers: &HeaderMap) -> bool {
     let Some(token) = value.strip_prefix("Bearer ") else {
         return false;
     };
-    constant_time_eq(token.trim().as_bytes(), state.token.as_bytes())
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    state.token.matches(token.trim())
 }
 
 async fn message(
@@ -209,6 +231,7 @@ mod tests {
             .unwrap();
         let info: IpcInfo = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(info, server.info);
+        assert!(!format!("{info:?}").contains(&info.token));
         let url = format!("http://127.0.0.1:{}/v1/message", info.port);
         let client = reqwest::Client::new();
         let denied = client

@@ -10,6 +10,8 @@ use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
 use url::{Host, Url};
 
 mod dispatch;
+pub(crate) mod credentials;
+use credentials::SessionToken;
 pub mod catalog;
 pub mod idm;
 pub(crate) mod runtime;
@@ -151,7 +153,7 @@ pub struct LaunchGrant {
 
 struct Session {
     manifest: Manifest,
-    token: String,
+    token: SessionToken,
     registered: bool,
     deadline: Instant,
     work: dispatch::Work,
@@ -169,25 +171,22 @@ pub struct PluginRegistry {
     sessions: Mutex<HashMap<String, Session>>,
 }
 
-fn same_token(a: &str, b: &str) -> bool {
-    a.len() == 64 && b.len() == 64
-        && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
+fn same_token(a: &str, b: &SessionToken) -> bool { b.matches(a) }
 
 impl PluginRegistry {
     /// Called only by a future trusted in-process supervisor after package
     /// approval, verification and isolation. No IPC route issues grants.
     pub fn authorize(&self, manifest: Manifest) -> Result<LaunchGrant, PluginError> {
-        self.authorize_inner(manifest, false)
+        self.authorize_inner(manifest, false).map(|token| LaunchGrant { token: token.wire().to_owned() })
     }
 
     // Only the trusted supervisor uses the exclusive grant path. Existing
     // fixture callers retain their replacement semantics.
-    pub(super) fn authorize_exclusive(&self, manifest: Manifest) -> Result<LaunchGrant, PluginError> {
+    fn authorize_exclusive(&self, manifest: Manifest) -> Result<SessionToken, PluginError> {
         self.authorize_inner(manifest, true)
     }
 
-    fn authorize_inner(&self, manifest: Manifest, exclusive: bool) -> Result<LaunchGrant, PluginError> {
+    fn authorize_inner(&self, manifest: Manifest, exclusive: bool) -> Result<SessionToken, PluginError> {
         manifest.validate()?;
         let mut sessions = self.sessions.lock();
         let now = Instant::now();
@@ -198,13 +197,11 @@ impl PluginRegistry {
         if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(&manifest.id) {
             return Err(PluginError::Capacity);
         }
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).map_err(|_| PluginError::RandomUnavailable)?;
-        let token = hex::encode(bytes);
+        let token = SessionToken::generate().map_err(|_| PluginError::RandomUnavailable)?;
         sessions.insert(manifest.id.clone(), Session {
-            manifest, token: token.clone(), registered: false, deadline: now + LEASE, work: dispatch::Work::default(),
+            manifest, token: token.duplicate(), registered: false, deadline: now + LEASE, work: dispatch::Work::default(),
         });
-        Ok(LaunchGrant { token })
+        Ok(token)
     }
 
     pub fn revoke(&self, plugin_id: &str) {
@@ -366,6 +363,13 @@ mod tests {
         assert_eq!(http.post(&reg).json(&registration).send().await.unwrap().status(), 401);
         assert_eq!(http.post(&reg).bearer_auth(&server.info.token).json(&registration)
             .send().await.unwrap().status(), 401);
+        // Even an account secret shaped like a 256-bit IPC token has no
+        // authority on either IPC route. It was not issued by either registry.
+        let account_secret = "c".repeat(64);
+        assert_eq!(http.post(&reg).bearer_auth(&account_secret).json(&registration)
+            .send().await.unwrap().status(), 401);
+        assert_eq!(http.post(format!("{base}/v1/message")).bearer_auth(&account_secret)
+            .json(&json!({"type":"hello"})).send().await.unwrap().status(), 401);
         assert_eq!(http.post(format!("{base}/v1/message")).bearer_auth(&grant.token)
             .json(&json!({"type":"hello"})).send().await.unwrap().status(), 401);
         assert_eq!(http.post(&beat).bearer_auth(&grant.token).json(&ping)
@@ -385,6 +389,7 @@ mod tests {
             .send().await.unwrap().status(), 401);
         assert_eq!(http.post(format!("{base}/v1/message")).bearer_auth(&server.info.token)
             .json(&json!({"type":"hello"})).send().await.unwrap().status(), 200);
+        println!("PASS: browser/session/account credential separation over actual IPC");
     }
 
     #[test]
