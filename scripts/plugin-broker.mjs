@@ -226,7 +226,7 @@ const routeLabels=new Map(Object.entries({
   '/api/fs/list':'list','/api/fs/get':'get'
 }));
 const routeLabel=route=>routeLabels.get(route)??'rejected';
-export async function runBrokerSession(child,broker,log=stageLog){
+export async function runBrokerSession(child,broker,log=stageLog,signal){
   let spawnFailed=false,pipeFailed=false,closing=false,reason='worker_stdout_eof';
   let count=0;
   const started=Date.now();
@@ -252,9 +252,13 @@ export async function runBrokerSession(child,broker,log=stageLog){
     if(!child.stdin.destroyed)child.stdin.end();
   }
   let protocolFailed=false;
+  const onAbort=()=>closeInput('host_input_closed');
   try{
-    await send(broker.publicBoot);
-    log('bootstrap_sent');
+    if(signal){
+      if(signal.aborted)onAbort();
+      else signal.addEventListener('abort',onAbort,{once:true});
+    }
+    if(!closing){await send(broker.publicBoot);log('bootstrap_sent');}
     for await(const msg of boundedLines(child.stdout)){
       if(!exact(msg,['kind','route','body'])||msg.kind!=='request'||typeof msg.route!=='string')fail();
       // Still drain stdout after EOF, but never forward a new operation.
@@ -268,6 +272,9 @@ export async function runBrokerSession(child,broker,log=stageLog){
       try{response={kind:'response',ok:true,data:await broker.call(msg.route,msg.body)}}
       catch{response={kind:'response',ok:false}}
       if(trace)log('request_end',{seq,route,ok:response.ok});
+      // Host EOF can arrive while a bounded HTTP call is in flight. Never
+      // write another response or forward a new request after closeInput.
+      if(closing)continue;
       if(broker.revoked){
         log('authorization_lost',{seq,route});
         // Keep the existing protocol: final negative response, then EOF.
@@ -279,26 +286,100 @@ export async function runBrokerSession(child,broker,log=stageLog){
     protocolFailed=true;
     log('session_error',{phase:closing?'shutdown':'protocol'});
     closeInput('session_error');
-  }finally{closeInput('worker_stdout_eof')}
+  }finally{signal?.removeEventListener('abort',onAbort);closeInput('worker_stdout_eof')}
   const result=await closed;
   const final={...result,reason,revoked:broker.revoked,protocolFailed,pipeFailed,elapsedMs:Date.now()-started};
   log('launcher_closed',final);
   return final;
 }
+// 04B-01: a single newline-framed bootstrap; stdin stays open as the
+// trusted host liveness channel. EOF is separate from bootstrap completion.
+// Reject extra frames; never log raw bytes or parser errors.
+export function supervisedBootstrap(stream,controller){
+  return new Promise((resolve,reject)=>{
+    let pending=Buffer.alloc(0),ready=false;
+    const invalid=()=>{controller.abort();if(!ready)reject(Error('invalid supervised bootstrap'))};
+    stream.on('data',c=>{
+      if(controller.signal.aborted)return;
+      if(ready){if(c.length)invalid();return}
+      const b=Buffer.from(c);
+      if(pending.length+b.length>65536){invalid();return}
+      pending=Buffer.concat([pending,b]);
+      const i=pending.indexOf(10);
+      if(i<0)return;
+      if(i!==pending.length-1){invalid();return}
+      let boot;
+      try{boot=JSON.parse(pending.subarray(0,i).toString('utf8'))}catch{invalid();return}
+      pending=Buffer.alloc(0);ready=true;resolve(boot);
+    });
+    stream.on('error',invalid);
+    stream.on('end',()=>{controller.abort();if(!ready)reject(Error('missing supervised bootstrap'))});
+    stream.on('close',()=>{controller.abort();if(!ready)reject(Error('closed supervised bootstrap'))});
+  });
+}
+
+// Read only trusted launcher stderr (sandbox stderr is already redacted by
+// the C# parent). A process exit code alone is not native closure evidence.
+export function nativeClosureReport(text){
+  const lines=text.split(/\r?\n/);
+  const one=p=>lines.filter(x=>p.test(x)).length===1;
+  const phase=p=>one(new RegExp('^\\[sandbox\\] loopback_config_query phase='+p+' win32=0$'))&&
+    one(new RegExp('^\\[sandbox\\] loopback_config phase='+p+' exemptions=\\d+ current_package_exempt=False valid=True cleanup_ok=True$'));
+  const forced=one(/^\[sandbox\] worker_shutdown_forced=true$/);
+  const processSignaled=one(new RegExp('^\\[sandbox\\] worker_process_signaled=true input_task_completed=(True|False) forced='+(forced?'True':'False')+'$'));
+  const nativeCleanup=phase('before_resume')&&phase('after_exit')&&
+    one(/^\[sandbox\] child_is_appcontainer=1$/)&&one(/^\[sandbox\] child_capability_count=0$/)&&
+    one(/^\[sandbox\] child_package_sid_matches=True$/)&&
+    one(/^\[sandbox\] AssignProcessToJobObject OK$/)&&
+    one(/^\[sandbox\] Job kill-on-close \/ active process=1 OK$/)&&
+    processSignaled&&one(/^\[sandbox\] worker_output_drained=true$/)&&
+    one(/^\[sandbox\] child_exit=\d+$/)&&one(/^\[sandbox\] loopback_policy_verified=true$/)&&
+    one(/^\[sandbox\] DeleteAppContainerProfile HRESULT=0x00000000$/)&&
+    !lines.some(x=>x.startsWith('[sandbox] launcher exception=')||x.startsWith('[sandbox] NativeErrorCode='));
+  return {nativeCleanup,forced};
+}
+async function readNativeClosure(stream){
+  if(!stream)return {nativeCleanup:false,forced:false};
+  let n=0;const chunks=[];
+  for await(const c of stream){const b=Buffer.from(c);n+=b.length;if(n<=256*1024)chunks.push(b)}
+  if(n>256*1024)return {nativeCleanup:false,forced:false};
+  return nativeClosureReport(Buffer.concat(chunks).toString('utf8'));
+}
 async function main(){
-  if(process.argv.length!==4||process.argv[2]!=='--integration-test'||process.platform!=='win32')fail();
+  const mode=process.argv[2];
+  if(process.argv.length!==4||!['--integration-test','--supervised-session'].includes(mode)||process.platform!=='win32')fail();
   const root=resolve(process.argv[3]);
-  const chunks=[];let n=0;
-  // This EOF only delimits the Rust bootstrap; it is NOT a shutdown signal.
-  for await(const c of process.stdin){n+=c.length;if(n>65536)fail();chunks.push(c)}
-  const boot=JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  const broker=makeBroker(boot);
-  stageLog('bootstrap_received');
-  const child=launchSandbox({entry:join(root,'src','sandbox-worker.mjs'),
-      adapter:join(root,'src','sandbox-adapter.mjs'),stopOnInputEof:true});
-  const r=await runBrokerSession(child,broker);
-  // Never turn a forced stop, protocol failure, signal or child error into success.
-  if(r.code!==0||r.signal||r.spawnFailed||r.protocolFailed||r.pipeFailed)process.exitCode=1;
+  const supervised=mode==='--supervised-session';
+  const controller=new AbortController();
+  let boot;
+  try{
+    if(supervised){
+      boot=await supervisedBootstrap(process.stdin,controller);
+      if(controller.signal.aborted)fail();
+    }else{
+      const chunks=[];let n=0;
+      // Legacy CI bootstrap is EOF-delimited. Keep the 03D/03H path intact.
+      for await(const c of process.stdin){n+=c.length;if(n>65536)fail();chunks.push(c)}
+      boot=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    }
+    const broker=makeBroker(boot);
+    stageLog('bootstrap_received');
+    const child=launchSandbox({entry:join(root,'src','sandbox-worker.mjs'),
+        adapter:join(root,'src','sandbox-adapter.mjs'),stopOnInputEof:true,captureDiagnostics:supervised});
+    const native=supervised?readNativeClosure(child.stderr).catch(()=>({nativeCleanup:false,forced:false})):null;
+    const r=await runBrokerSession(child,broker,stageLog,supervised?controller.signal:undefined);
+    // Never turn a forced stop, protocol failure, signal or child error into success.
+    if(r.code!==0||r.signal||r.spawnFailed||r.protocolFailed||r.pipeFailed)process.exitCode=1;
+    if(supervised){
+      const evidence=await native;
+      if(evidence.forced&&r.code===0)evidence.nativeCleanup=false;
+      stageLog('native_closure',evidence);
+      if(!evidence.nativeCleanup)process.exitCode=1;
+      // One bounded machine-readable report. No user data, paths or secrets.
+      process.stdout.write(JSON.stringify({kind:'supervised_closed',...evidence,
+        code:r.code,signal:r.signal,protocolFailed:r.protocolFailed,pipeFailed:r.pipeFailed,spawnFailed:r.spawnFailed})+'\n');
+    }
+  }finally{if(supervised)process.stdin.destroy()}
 }
 if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url)
   main().catch(()=>{console.error('Plugin broker stopped (redacted)');process.exitCode=1});

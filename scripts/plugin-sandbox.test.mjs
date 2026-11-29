@@ -3,14 +3,14 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import http from 'node:http';
 import {spawn,spawnSync} from 'node:child_process';
-import {Readable} from 'node:stream';
+import {Readable,PassThrough} from 'node:stream';
 import {constants as fsConstants} from 'node:fs';
 import {createHash} from 'node:crypto';
 import os from 'node:os';
 import fs from 'node:fs/promises';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {makeBroker,launchSandbox,boundedLines,runBrokerSession} from './plugin-broker.mjs';
+import {makeBroker,launchSandbox,boundedLines,runBrokerSession,supervisedBootstrap,nativeClosureReport} from './plugin-broker.mjs';
 const here=fileURLToPath(new URL('.',import.meta.url));
 const id='2f81a108-1234-4ace-8d11-91ffe1234567';
 const boot={port:1234,token:'a'.repeat(64),plugin_id:'cloud',version:'0.3.0-test',
@@ -592,4 +592,89 @@ process.stdout.write('{"kind":"ready"}\\n');
   assert.match(diagnostics,/\[sandbox\] child_exit=1(?:\r?\n|$)/);
   assert.equal(result.code,1,'forced stop must be reported as failure');
   assert.equal(result.signal,null);
+});
+
+// 04B-01: bootstrap framing and host liveness are independent of worker EOF.
+test('04b framed bootstrap remains live until host EOF; rejects extra and missing frames',async()=>{
+  const host=new PassThrough(),controller=new AbortController();
+  const parsed=supervisedBootstrap(host,controller);
+  host.write('{"fixture":');host.write('true}\n');
+  assert.deepEqual(await parsed,{fixture:true});
+  assert.equal(controller.signal.aborted,false);
+  host.end();await new Promise(resolve=>host.once('end',resolve));
+  assert.equal(controller.signal.aborted,true);
+  for(const bytes of ['{}\n{}\n','x\n','x'.repeat(65537),'{}']){
+    const h=new PassThrough(),c=new AbortController(),p=supervisedBootstrap(h,c);
+    h.end(bytes);await assert.rejects(p);assert.equal(c.signal.aborted,true);
+  }
+  const h=new PassThrough(),c=new AbortController(),p=supervisedBootstrap(h,c);
+  h.write('{}\n');await p;h.write('{}\n');assert.equal(c.signal.aborted,true);h.end();
+});
+
+test('04b host EOF closes a real child even during an in-flight trusted HTTP request',{timeout:15000},async t=>{
+  const host=new PassThrough(),controller=new AbortController();
+  const parsed=supervisedBootstrap(host,controller);
+  host.write(JSON.stringify(boot)+'\n');await parsed;
+  const calls=[];
+  const server=http.createServer((req,res)=>{
+    req.resume();req.on('end',()=>{
+      calls.push(req.url);
+      res.setHeader('Content-Type','application/json');
+      if(req.url.endsWith('/register'))res.end('{"ok":true}');
+      else{
+        host.end(); // stop while the HTTP request is still outstanding
+        setTimeout(()=>res.end('{"ok":true}'),100);
+      }
+    });
+  });
+  await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve)});
+  t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections?.()}));
+  const upstream=await httpFixture(t,()=>[500]);
+  const broker=makeBroker({...boot,port:server.address().port,config:{...boot.config,port:upstream.port}});
+  const program=`import {createInterface} from 'node:readline';
+    const rl=createInterface({input:process.stdin});
+    let state=0;
+    const send=o=>process.stdout.write(JSON.stringify(o)+'\\n');
+    rl.on('line',line=>{
+      const msg=JSON.parse(line);
+      if(state===0&&msg.kind==='bootstrap'){
+        state=1;send(${JSON.stringify(requestFrame('/v1/plugins/register',registerBody))});
+      }else if(state===1&&msg.ok===true){
+        state=2;send(${JSON.stringify(requestFrame('/v1/plugins/heartbeat',{plugin_id:'cloud'}))});
+      }else state=9;
+    });
+    rl.on('close',()=>{process.exitCode=state===2?1:7;});`;
+  const child=spawn(process.execPath,['--input-type=module','--eval',program],{stdio:['pipe','pipe','ignore']});
+  t.after(()=>{if(child.exitCode===null&&child.signalCode===null)child.kill()});
+  const watchdog=setTimeout(()=>child.kill(),8000);t.after(()=>clearTimeout(watchdog));
+  const events=[];
+  const result=await runBrokerSession(child,broker,(phase,fields)=>events.push({phase,fields}),controller.signal);
+  assert.equal(result.code,1);assert.equal(result.signal,null);
+  assert.equal(result.reason,'host_input_closed');assert.equal(result.revoked,false);
+  assert.equal(result.protocolFailed,false);assert.equal(result.pipeFailed,false);
+  assert.deepEqual(calls,['/v1/plugins/register','/v1/plugins/heartbeat']);
+  assert.deepEqual(upstream.calls,[]);
+  assert.ok(events.some(e=>e.phase==='input_close_requested'));
+  assert.equal(events.at(-1).phase,'launcher_closed');
+});
+
+test('04b cleanup report requires native guard, signaled process, drain and Profile deletion',()=>{
+  const lines=[
+    '[sandbox] child_is_appcontainer=1','[sandbox] child_capability_count=0',
+    '[sandbox] child_package_sid_matches=True',
+    '[sandbox] AssignProcessToJobObject OK','[sandbox] Job kill-on-close / active process=1 OK',
+    ...['before_resume','after_exit'].flatMap(p=>[
+      `[sandbox] loopback_config_query phase=${p} win32=0`,
+      `[sandbox] loopback_config phase=${p} exemptions=0 current_package_exempt=False valid=True cleanup_ok=True`]),
+    '[sandbox] worker_process_signaled=true input_task_completed=True forced=False',
+    '[sandbox] worker_output_drained=true','[sandbox] child_exit=1',
+    '[sandbox] loopback_policy_verified=true','[sandbox] DeleteAppContainerProfile HRESULT=0x00000000'];
+  const report=a=>nativeClosureReport(a.join('\r\n'));
+  assert.deepEqual(report(lines),{nativeCleanup:true,forced:false});
+  for(let i=0;i<lines.length;i++)assert.equal(report(lines.filter((_,j)=>i!==j)).nativeCleanup,false);
+  assert.equal(report([...lines,lines[0]]).nativeCleanup,false);
+  assert.equal(report([...lines,'[sandbox] launcher exception=Fixture; HRESULT=0x80004005']).nativeCleanup,false);
+  const forced=lines.map(s=>s.replace('forced=False','forced=True'));
+  assert.equal(report(forced).nativeCleanup,false);
+  assert.deepEqual(report([...forced,'[sandbox] worker_shutdown_forced=true']),{nativeCleanup:true,forced:true});
 });
