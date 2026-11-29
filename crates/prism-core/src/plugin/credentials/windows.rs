@@ -103,6 +103,18 @@ impl Vault {
     pub(crate) fn save_scoped(&mut self,key:OpenListAccount,policy:&AccountPolicy,auth:&OpenListAuthorization)->Result<()> {
         policy.validate()?;
         if key.0.is_nil() || auth.0.0.len()<16 {return Err(Error::Invalid)}
+        if policy.endpoint.is_some() {
+            policy.validate_authenticated(key)?;
+            if !auth.valid_authenticated(){return Err(Error::Invalid)}
+            match self.load_scoped(key) {
+                Ok((old,_)) if old.permits_update(policy)=>(),
+                Err(Error::Missing)=>(),
+                _=>return Err(Error::Invalid),
+            }
+            self.check_endpoint_conflicts(key,policy)?;
+        } else if !cfg!(test) {
+            return Err(Error::Invalid);
+        }
         let meta=serde_json::to_vec(policy).map_err(|_|Error::Invalid)?;
         let mut record=Secret(Vec::new());
         record.0.extend_from_slice(SCOPED_MAGIC);
@@ -120,10 +132,35 @@ impl Vault {
         let end=4usize.checked_add(n).ok_or(Error::Invalid)?;
         let policy:AccountPolicy=serde_json::from_slice(rest.get(4..end).ok_or(Error::Invalid)?).map_err(|_|Error::Invalid)?;
         policy.validate()?;
+        if policy.endpoint.is_some() {policy.validate_authenticated(key)?;}
         let auth=rest.get(end..).ok_or(Error::Invalid)?;
         if auth.len()<16||auth.len()>MAX_SECRET{return Err(Error::Invalid)}
         let auth=std::str::from_utf8(auth).map_err(|_|Error::Invalid)?;
-        Ok((policy,OpenListAuthorization::new(auth.to_owned())?))
+        let auth=OpenListAuthorization::new(auth.to_owned())?;
+        if policy.endpoint.is_some()&&!auth.valid_authenticated(){return Err(Error::Invalid)}
+        Ok((policy,auth))
+    }
+    // The exclusive private store lock is held by self. Read each account via
+    // the existing ACL/DPAPI boundary; unreadable/legacy-opaque records cannot
+    // be used to infer that the endpoint is unclaimed. Bound the scan.
+    pub(crate) fn check_endpoint_conflicts(&self,key:OpenListAccount,policy:&AccountPolicy)->Result<()> {
+        let mut count=0usize;
+        for entry in storage(fs::read_dir(&self.root))? {
+            let entry=storage(entry)?;
+            let name=entry.file_name();
+            let Some(name)=name.to_str() else {return Err(Error::Invalid)};
+            let lower=name.to_ascii_lowercase();
+            if lower.starts_with("openlist-") && lower.ends_with(".dpapi") && lower!=name {
+                return Err(Error::Invalid);
+            }
+            let Some(id)=name.strip_prefix("openlist-").and_then(|s|s.strip_suffix(".dpapi")) else {continue};
+            count+=1;if count>128{return Err(Error::Invalid)}
+            let id=uuid::Uuid::parse_str(id).map_err(|_|Error::Invalid)?;
+            if id==key.0 {continue}
+            let (other,_secret)=self.load_scoped(OpenListAccount(id))?;
+            if policy.conflicts(&other){return Err(Error::Invalid)}
+        }
+        Ok(())
     }
     pub(crate) fn delete_openlist(&mut self,key:OpenListAccount)->Result<()>{self.delete(Key::OpenList(key))}
     pub(crate) fn save_drive(&mut self,key:DriveAccount,secret:&DriveCredential)->Result<()>{self.put(Key::Drive(key),&secret.0)}
@@ -141,7 +178,7 @@ mod tests {
         let b=OpenListAccount(uuid::Uuid::new_v4());
         let service=uuid::Uuid::new_v4();
         let policy=AccountPolicy{service_id:service,port:5244,drive:Drive::Baidu,mounts:vec!["/fixture".into()],
-            operations:vec![super::super::super::Capability::List],allowed_hosts:vec![],ttl_seconds:60};
+            operations:vec![super::super::super::Capability::List],allowed_hosts:vec![],ttl_seconds:60,endpoint:None};
         let token="synthetic-03b-account-auth-unique";
         let auth=OpenListAuthorization::new(token.into()).unwrap();
         let mut v=Vault::open(d.path()).unwrap();
@@ -158,6 +195,28 @@ mod tests {
         assert!(v.save_scoped(a,&wrong,&auth).is_err());
         assert!(fs::read(v.path(Key::OpenList(a))).unwrap()==bytes);
         v.delete_openlist(a).unwrap();assert!(v.load_scoped(a).is_err());
+        v.delete_openlist(b).unwrap();
+        let mut authenticated=policy.clone();
+        authenticated.endpoint=Some(EndpointTrust{account_id:a.0,service_id:service,drive:Drive::Baidu,
+            mount_roots:vec!["/fixture".into()],
+            ca_pem:super::super::TEST_ENDPOINT_CA.into(),
+            leaf_sha256:"a".repeat(64)});
+        v.save_scoped(a,&authenticated,&auth).unwrap();
+        let (loaded,_)=v.load_scoped(a).unwrap();
+        assert!(loaded.validate_authenticated(a).is_ok());
+        let mut rebind=authenticated.clone();rebind.endpoint.as_mut().unwrap().leaf_sha256="b".repeat(64);
+        assert!(v.save_scoped(a,&rebind,&auth).is_err());
+        let mut narrow=authenticated.clone();narrow.ttl_seconds=30;
+        v.save_scoped(a,&narrow,&auth).unwrap();
+        assert!(v.save_scoped(a,&authenticated,&auth).is_err());
+        assert!(v.save_scoped(b,&authenticated,&auth).is_err());
+        authenticated.endpoint.as_mut().unwrap().account_id=b.0;
+        assert!(v.save_scoped(b,&authenticated,&auth).is_err()); // same mount authority
+        authenticated.mounts=vec!["/second".into()];
+        authenticated.endpoint.as_mut().unwrap().mount_roots=authenticated.mounts.clone();
+        v.save_scoped(b,&authenticated,&auth).unwrap();
+        v.delete_openlist(a).unwrap();v.delete_openlist(b).unwrap();
+        println!("PASS: DPAPI authenticated endpoint binding and mount conflict refusal");
         println!("PASS: DPAPI account policy envelope, ciphertext and legacy/cross-account refusal");
     }
     #[test]
