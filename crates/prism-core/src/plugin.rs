@@ -13,6 +13,8 @@ mod dispatch;
 pub mod catalog;
 pub mod idm;
 pub(crate) mod runtime;
+#[cfg(windows)]
+pub(crate) mod installation;
 pub use dispatch::{Reply, CallError, ErrorCode};
 #[cfg(test)] mod supervisor;
 pub const PROTOCOL_VERSION: u32 = 1;
