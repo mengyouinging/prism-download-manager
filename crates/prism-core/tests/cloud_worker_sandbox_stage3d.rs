@@ -83,13 +83,23 @@ async fn cloud_worker_sandbox_stage3d() {
     // Validate the actual private IPC file (synthetic token) with a
     // running AppContainer before granting the actual cloud worker.
     let mut denial=Command::new(&node);
-    denial.arg("--test").arg(broker.parent().unwrap().join("plugin-sandbox.test.mjs")).env_clear()
+    // Keep the full Node regression under the original minimal environment,
+    // including the actual private IPC file test. TAP provides an independent
+    // success marker for that specific test, not merely the suite exit code.
+    denial.arg("--test").arg("--test-reporter=tap")
+        .arg(broker.parent().unwrap().join("plugin-sandbox.test.mjs")).env_clear()
         .env("PRISM_PRIVATE_IPC_PATH",dir.path().join("ipc.json"))
-        .stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     for key in ["SystemRoot","LOCALAPPDATA","TEMP","TMP"] {
         if let Some(x)=std::env::var_os(key){denial.env(key,x);}
     }
-    assert!(denial.status().await.unwrap().success(),"actual IPC ACL denial test failed");
+    let denial_result=denial.output().await.expect("sanitized-env Node suite spawn failed");
+    let denial_stdout=String::from_utf8_lossy(&denial_result.stdout);
+    print!("{denial_stdout}");
+    eprint!("{}",String::from_utf8_lossy(&denial_result.stderr));
+    assert_eq!(denial_stdout.lines().filter(|line| line.trim()=="# PASS: actual private IPC seven-check isolation and native policy verified").count(),1,
+        "actual private IPC isolation success evidence missing or duplicated");
+    assert!(denial_result.status.success(),"sanitized-env Node regression suite failed (actual IPC evidence reported separately)");
     let grant=s.plugins.authorize(manifest.clone()).expect("fixture authorization");
     let mut cmd=Command::new(node);
     cmd.arg(&broker).arg("--integration-test").arg(&root).current_dir(&root).env_clear()
