@@ -121,6 +121,9 @@ jobs:
           if(-not ($result | Select-String -SimpleMatch 'PASS: installed lifecycle requires a DPAPI-backed account')) {
             throw 'Installed credential integration did not run'
           }
+          foreach($marker in @('PASS: bound account/service, locked vault, update/logout and installed session cleanup','PASS: scoped real HTTP, in-flight revocation, new account snapshot and hard expiry')) {
+            if(-not ($result | Select-String -SimpleMatch $marker)){throw 'Stage 04B-03B actual scoped lifecycle did not run'}
+          }
       - name: Stage 04B-03A credential boundaries, DPAPI and private ACL
         shell: pwsh
         run: |
@@ -130,6 +133,9 @@ jobs:
           $result | ForEach-Object { Write-Host $_ }
           if($exit -ne 0 -or -not ($result | Select-String -SimpleMatch 'PASS: user DPAPI, account/category binding, ciphertext-only storage, replace/delete and unsafe ACL refusal')) {
             throw 'Credential vault tests failed or did not run'
+          }
+          if(-not ($result | Select-String -SimpleMatch 'PASS: DPAPI account policy envelope, ciphertext and legacy/cross-account refusal')) {
+            throw 'Scoped account envelope test did not run'
           }
           $acl=@(cargo test --locked -p prism-core --lib ipc::private_windows::tests::actual_private_acl_and_rejected_broad_acl -- --exact --nocapture 2>&1)
           $exit=$LASTEXITCODE
@@ -145,3 +151,14 @@ jobs:
           }
           cargo test --locked -p prism-core --lib ipc::tests::authenticates_and_dispatches -- --exact --nocapture
           if($LASTEXITCODE -ne 0){throw 'Browser metadata compatibility failed'}
+      - name: Stage 04B-03B scoped broker and absolute grant policy
+        shell: pwsh
+        run: |
+          $nodeResult=@(node --test --test-name-pattern '03B ' scripts/plugin-sandbox.test.mjs 2>&1)
+          $exit=$LASTEXITCODE
+          $nodeResult | ForEach-Object { Write-Host $_ }
+          if($exit -ne 0 -or -not ($nodeResult | Select-String -Pattern '^# pass 7$') -or -not ($nodeResult | Select-String -Pattern '^# fail 0$')){throw 'Scoped broker tests failed or did not run'}
+          $result=@(cargo test --locked -p prism-core --lib plugin::runtime::tests::absolute_grant_expiry_cannot_be_renewed -- --exact --nocapture 2>&1)
+          $exit=$LASTEXITCODE
+          $result | ForEach-Object { Write-Host $_ }
+          if($exit -ne 0 -or -not ($result | Select-String -SimpleMatch 'test result: ok. 1 passed; 0 failed')) {throw 'Absolute grant test failed or did not run'}
