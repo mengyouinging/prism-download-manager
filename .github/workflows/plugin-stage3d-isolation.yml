@@ -13,6 +13,8 @@ on:
       - 'crates/prism-core/src/plugin.rs'
       - 'crates/prism-core/src/plugin/runtime.rs'
       - 'crates/prism-core/src/plugin/installation.rs'
+      - 'crates/prism-core/src/plugin/credentials.rs'
+      - 'crates/prism-core/src/plugin/credentials/**'
       - 'scripts/plugin-stage04b02-candidate.py'
       - 'crates/prism-core/src/plugin/dispatch.rs'
       - 'crates/prism-core/src/manager/mod.rs'
@@ -116,3 +118,30 @@ jobs:
           if($exit -ne 0 -or -not ($result | Select-String -SimpleMatch 'PASS: pinned installation, leased files, rollback and installed AppContainer lifecycle')) {
             throw 'Installed AppContainer lifecycle failed or did not run'
           }
+          if(-not ($result | Select-String -SimpleMatch 'PASS: installed lifecycle requires a DPAPI-backed account')) {
+            throw 'Installed credential integration did not run'
+          }
+      - name: Stage 04B-03A credential boundaries, DPAPI and private ACL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $result=@(cargo test --locked -p prism-core --lib plugin::credentials:: -- --nocapture 2>&1)
+          $exit=$LASTEXITCODE
+          $result | ForEach-Object { Write-Host $_ }
+          if($exit -ne 0 -or -not ($result | Select-String -SimpleMatch 'PASS: user DPAPI, account/category binding, ciphertext-only storage, replace/delete and unsafe ACL refusal')) {
+            throw 'Credential vault tests failed or did not run'
+          }
+          $acl=@(cargo test --locked -p prism-core --lib ipc::private_windows::tests::actual_private_acl_and_rejected_broad_acl -- --exact --nocapture 2>&1)
+          $exit=$LASTEXITCODE
+          $acl | ForEach-Object { Write-Host $_ }
+          if($exit -ne 0 -or -not ($acl | Select-String -SimpleMatch 'PASS: actual protected owner/user/SYSTEM ACL and broad ACL refusal')) {
+            throw 'Private ACL tests failed or did not run'
+          }
+          $ipc=@(cargo test --locked -p prism-core --lib plugin::tests::scoped_ipc_register_heartbeat_and_revoke -- --exact --nocapture 2>&1)
+          $exit=$LASTEXITCODE
+          $ipc | ForEach-Object { Write-Host $_ }
+          if($exit -ne 0 -or -not ($ipc | Select-String -SimpleMatch 'PASS: browser/session/account credential separation over actual IPC')) {
+            throw 'Credential separation IPC test failed or did not run'
+          }
+          cargo test --locked -p prism-core --lib ipc::tests::authenticates_and_dispatches -- --exact --nocapture
+          if($LASTEXITCODE -ne 0){throw 'Browser metadata compatibility failed'}

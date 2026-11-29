@@ -15,9 +15,12 @@ on:
       - 'crates/prism-core/src/plugin.rs'
       - 'crates/prism-core/src/plugin/runtime.rs'
       - 'crates/prism-core/src/plugin/installation.rs'
+      - 'crates/prism-core/src/plugin/credentials.rs'
+      - 'crates/prism-core/src/plugin/credentials/**'
       - 'scripts/plugin-stage04b02-candidate.py'
       - 'crates/prism-core/src/plugin/dispatch.rs'
       - 'crates/prism-core/src/ipc.rs'
+      - 'crates/prism-core/src/ipc_private_windows.rs'
       - 'crates/prism-core/src/manager/mod.rs'
       - 'scripts/apply-plugin-stage4a.mjs'
   workflow_dispatch:
