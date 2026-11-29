@@ -12,6 +12,8 @@ on:
       - 'crates/prism-core/src/ipc.rs'
       - 'crates/prism-core/src/plugin.rs'
       - 'crates/prism-core/src/plugin/runtime.rs'
+      - 'crates/prism-core/src/plugin/production.rs'
+      - 'crates/prism-core/src/plugin/lease.rs'
       - 'crates/prism-core/src/plugin/installation.rs'
       - 'crates/prism-core/src/plugin/credentials.rs'
       - 'crates/prism-core/src/plugin/credentials/**'
@@ -90,6 +92,25 @@ jobs:
           if($exit -ne 0 -or -not ($result | Select-String -SimpleMatch 'PASS: actual Core IPC, exclusive grant, digest refusal, AppContainer stop/restart and Core shutdown')) {
             throw 'Supervised AppContainer lifecycle failed or did not run'
           }
+      - name: Stage 04B-04-01 readiness and independent lease foundation
+        shell: pwsh
+        run: |
+          foreach($test in @(
+            'plugin::lease::tests::absolute_and_liveness_clocks_are_independent',
+            'plugin::lease::tests::missed_heartbeat_and_invalid_lifetimes_fail_closed',
+            'plugin::production::tests::verified_local_inputs_never_admit_production',
+            'plugin::production::tests::supervision_transitions_require_real_grant_and_cleanup',
+            'plugin::runtime::tests::supervision_survives_expired_grant_without_renewing_it',
+            'plugin::runtime::tests::core_production_interfaces_without_ipc_fail_closed',
+            'plugin::runtime::windows::tests::cancelled_readiness_probe_retains_admission'
+          )){
+            $result=@(cargo test --locked -p prism-core --lib $test -- --exact --nocapture 2>&1)
+            $exit=$LASTEXITCODE
+            $result | ForEach-Object { Write-Host $_ }
+            if($exit -ne 0 -or -not ($result | Select-String -SimpleMatch 'test result: ok. 1 passed; 0 failed')) {
+              throw "Production foundation test failed or did not run: $test"
+            }
+          }
       - name: Stage 04B-02 approved installation and installed lifecycle
         shell: pwsh
         run: |
@@ -117,6 +138,9 @@ jobs:
           $result | ForEach-Object { Write-Host $_ }
           if($exit -ne 0 -or -not ($result | Select-String -SimpleMatch 'PASS: pinned installation, leased files, rollback and installed AppContainer lifecycle')) {
             throw 'Installed AppContainer lifecycle failed or did not run'
+          }
+          if(-not ($result | Select-String -SimpleMatch 'PASS: production local probe, missing and mismatched accounts, locked Core start')){
+            throw 'Production local readiness probe did not run'
           }
           if(-not ($result | Select-String -SimpleMatch 'PASS: installed lifecycle requires a DPAPI-backed account')) {
             throw 'Installed credential integration did not run'
