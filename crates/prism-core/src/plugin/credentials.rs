@@ -49,8 +49,9 @@ impl SessionToken {
     pub(super) fn duplicate(&self) -> Self { Self(Secret(self.0.0.clone())) }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Drive { Baidu, Ali, Quark, Pan123, Mobile, Tianyi, Xunlei, Uc }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all="lowercase")]
+pub(crate) enum Drive { Baidu, Ali, Quark, #[serde(rename="123")] Pan123, Mobile, Tianyi, Xunlei, Uc }
 impl Drive {
     fn name(self) -> &'static str { match self {
         Self::Baidu => "baidu", Self::Ali => "ali", Self::Quark => "quark", Self::Pan123 => "123",
@@ -81,7 +82,7 @@ impl OpenListAuthorization {
             || secret.0.first() == Some(&b' ') || secret.0.last() == Some(&b' ') { return Err(Error::Invalid); }
         Ok(Self(secret))
     }
-    fn wire(&self) -> &str { self.0.text() }
+    pub(super) fn wire(&self) -> &str { self.0.text() }
 }
 // Reserved host-side per-drive storage. Not interpreted, sent to the worker,
 // or used as OpenList authorization. Actual upstream login is out of scope.
@@ -99,43 +100,66 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::Vault;
 
-// Wire schema only; no persistent or debug serialization of credentials.
-// The installed launch path accepts this non-credential settings struct plus
-// a vault/account key, not arbitrary JSON with a caller-supplied token.
+// Host-provisioned OpenList account policy. One drive per grant; mount and
+// operation lists are positive allowlists. The service UUID is a local
+// configuration identity, not authentication of a plaintext HTTP peer.
 #[cfg(windows)]
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BrokerSettings {
+pub(crate) struct AccountPolicy {
+    pub(crate) service_id: uuid::Uuid,
     pub(crate) port: u16,
+    pub(crate) drive: Drive,
     pub(crate) mounts: Vec<String>,
+    pub(crate) operations: Vec<super::Capability>,
     pub(crate) allowed_hosts: Vec<String>,
-    #[serde(default)]
-    pub(crate) drives: Vec<DriveRule>,
-    #[serde(default)]
-    pub(crate) handoffs: Vec<Handoff>,
+    pub(crate) ttl_seconds: u64,
 }
 #[cfg(windows)]
-#[derive(serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct DriveRule {
-    enabled: bool, share_hosts: Vec<String>, #[serde(default)] direct_hosts: Vec<String>,
-}
-#[cfg(windows)]
-#[derive(serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Handoff {
-    share_url: String, direct_url: String, filename: String, size: u64, expires_at: Option<String>,
+impl AccountPolicy {
+    pub(super) fn validate(&self) -> Result<()> {
+        use std::collections::HashSet;
+        let valid_mount = |p: &str| p.len() <= 1024 && p.starts_with('/') && p != "/"
+            && p[1..].split('/').all(|x| !x.is_empty() && x != "." && x != ".."
+                && !x.ends_with(' ') && !x.ends_with('.') && !x.chars().any(|c| c.is_control() || "\\%?#:".contains(c)));
+        // Current frozen cloud manifest contains only share hosts. No generic
+        // direct CDN or manual handoff permission is inferred from it.
+        let approved: &[&str] = match self.drive {
+            Drive::Baidu => &["pan.baidu.com"], Drive::Ali => &["www.alipan.com", "www.aliyundrive.com"],
+            Drive::Quark => &["pan.quark.cn"], Drive::Pan123 => &["www.123pan.com"],
+            Drive::Mobile => &["caiyun.139.com"], Drive::Tianyi => &["cloud.189.cn"],
+            Drive::Xunlei => &["pan.xunlei.com"], Drive::Uc => &["drive.uc.cn"],
+        };
+        if self.service_id.is_nil() || self.port == 0 || !(1..=90).contains(&self.ttl_seconds)
+            || self.mounts.is_empty() || self.mounts.len() > 32 || !self.mounts.iter().all(|m| valid_mount(m))
+            || self.mounts.iter().collect::<HashSet<_>>().len() != self.mounts.len()
+            || self.operations.is_empty() || self.operations.iter().collect::<HashSet<_>>().len() != self.operations.len()
+            || self.allowed_hosts.len() > approved.len()
+            || self.allowed_hosts.iter().collect::<HashSet<_>>().len() != self.allowed_hosts.len()
+            || !self.allowed_hosts.iter().all(|h| approved.contains(&h.as_str()))
+            || (self.operations.contains(&super::Capability::Refresh) && !self.operations.contains(&super::Capability::Resolve)) {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
 }
 #[cfg(windows)]
 #[derive(serde::Serialize)]
-pub(super) struct BrokerWire<'a> {
-    #[serde(flatten)] settings: &'a BrokerSettings,
-    token: &'a str,
+pub(super) struct ScopedWire<'a> {
+    port: u16, mounts: &'a [String], allowed_hosts: &'a [String], token: &'a str,
+    scope: ScopeWire<'a>,
 }
 #[cfg(windows)]
-impl BrokerSettings {
-    pub(super) fn wire<'a>(&'a self, auth: &'a OpenListAuthorization) -> BrokerWire<'a> {
-        BrokerWire { settings: self, token: auth.wire() }
+#[derive(serde::Serialize)]
+struct ScopeWire<'a> {
+    account_id: uuid::Uuid,
+    #[serde(flatten)] policy: &'a AccountPolicy,
+}
+#[cfg(windows)]
+impl AccountPolicy {
+    pub(super) fn wire<'a>(&'a self, account: OpenListAccount, auth: &'a OpenListAuthorization) -> ScopedWire<'a> {
+        ScopedWire { port: self.port, mounts: &self.mounts, allowed_hosts: &self.allowed_hosts,
+            token: auth.wire(), scope: ScopeWire { account_id: account.0, policy: self } }
     }
 }
 
@@ -164,11 +188,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn settings_cannot_include_authentication_fields() {
-        let good = serde_json::json!({"port":1234,"mounts":["/fixture"],"allowed_hosts":["example.com"]});
-        assert!(serde_json::from_value::<BrokerSettings>(good.clone()).is_ok());
+        let good = serde_json::json!({"service_id":uuid::Uuid::new_v4(),"port":1234,"drive":"baidu",
+            "mounts":["/fixture"],"operations":["list"],"allowed_hosts":[],"ttl_seconds":60});
+        assert!(serde_json::from_value::<AccountPolicy>(good.clone()).unwrap().validate().is_ok());
         for field in ["token","ipc_token","session_token","cookie","authorization"] {
             let mut bad=good.clone(); bad[field]=serde_json::json!("synthetic");
-            assert!(serde_json::from_value::<BrokerSettings>(bad).is_err());
+            assert!(serde_json::from_value::<AccountPolicy>(bad).is_err());
         }
+        let mut bad=good.clone();bad["allowed_hosts"]=serde_json::json!(["pan.quark.cn"]);
+        assert!(serde_json::from_value::<AccountPolicy>(bad).unwrap().validate().is_err());
     }
 }
