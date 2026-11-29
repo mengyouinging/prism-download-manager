@@ -156,6 +156,7 @@ struct Session {
     token: SessionToken,
     registered: bool,
     deadline: Instant,
+    hard_deadline: Option<Instant>,
     work: dispatch::Work,
 }
 
@@ -187,19 +188,25 @@ impl PluginRegistry {
     }
 
     fn authorize_inner(&self, manifest: Manifest, exclusive: bool) -> Result<SessionToken, PluginError> {
+        self.authorize_bounded(manifest, exclusive, None)
+    }
+
+    fn authorize_bounded(&self, manifest: Manifest, exclusive: bool, lifetime: Option<Duration>) -> Result<SessionToken, PluginError> {
         manifest.validate()?;
         let mut sessions = self.sessions.lock();
         let now = Instant::now();
         sessions.retain(|_, s| s.deadline > now);
-        if exclusive && sessions.contains_key(&manifest.id) {
+        if sessions.get(&manifest.id).is_some_and(|s| exclusive || s.hard_deadline.is_some()) {
             return Err(PluginError::SessionActive);
         }
         if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(&manifest.id) {
             return Err(PluginError::Capacity);
         }
         let token = SessionToken::generate().map_err(|_| PluginError::RandomUnavailable)?;
+        let hard_deadline = lifetime.map(|d| now + d);
+        let deadline = hard_deadline.map_or(now + LEASE, |hard| hard.min(now + LEASE));
         sessions.insert(manifest.id.clone(), Session {
-            manifest, token: token.duplicate(), registered: false, deadline: now + LEASE, work: dispatch::Work::default(),
+            manifest, token: token.duplicate(), registered: false, deadline, hard_deadline, work: dispatch::Work::default(),
         });
         Ok(token)
     }
@@ -241,7 +248,7 @@ impl PluginRegistry {
             return Err(StatusCode::BAD_REQUEST);
         }
         s.registered = true;
-        s.deadline = now + LEASE;
+        s.deadline = s.hard_deadline.map_or(now + LEASE, |hard| hard.min(now + LEASE));
         Ok(())
     }
 
@@ -252,7 +259,7 @@ impl PluginRegistry {
         if !s.registered || s.deadline <= now || !same_token(token, &s.token) {
             return Err(StatusCode::UNAUTHORIZED);
         }
-        s.deadline = now + LEASE;
+        s.deadline = s.hard_deadline.map_or(now + LEASE, |hard| hard.min(now + LEASE));
         Ok(())
     }
 }
