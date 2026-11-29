@@ -2,6 +2,9 @@
 // The sandbox receives neither port nor token of either privileged service.
 // Only a fixed OpenList read-only API and existing Prism plugin routes.
 import http from 'node:http';
+import https from 'node:https';
+import tls from 'node:tls';
+import {createHash,X509Certificate} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {resolve,join} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
@@ -35,13 +38,42 @@ function httpsUrl(raw,hosts){
 class UpstreamHttpError extends Error {
   constructor(status){super('broker upstream rejected');this.status=status;}
 }
-function localPost(p,route,body,authorization,signal){
+// Only the trusted bootstrap can provide this authority. No OS/default CA
+// fallback, DNS, insecure TLS override, session resumption or redirect.
+// The regular hostname/IP check and CA chain validation are not replaced.
+function tlsOptions(trust){
+  return {host:'127.0.0.1',ca:trust.ca_pem,rejectUnauthorized:true,minVersion:'TLSv1.2',
+    servername:'',checkServerIdentity(_hostname,cert){
+      if(tls.checkServerIdentity('127.0.0.1',cert)||
+          !cert.raw||createHash('sha256').update(cert.raw).digest('hex')!==trust.leaf_sha256)
+        return Error('broker service identity rejected');
+    }};
+}
+function verifiedPeer(socket,trust){
+  const cert=socket.getPeerCertificate();
+  return socket.authorized===true&&!!cert?.raw&&
+    !tls.checkServerIdentity('127.0.0.1',cert)&&
+    createHash('sha256').update(cert.raw).digest('hex')===trust.leaf_sha256;
+}
+function verifyEndpoint(p,trust,signal){
+  if(!port(p)||signal?.aborted)fail();
+  return new Promise((resolve,reject)=>{
+    const socket=tls.connect({...tlsOptions(trust),port:p,signal});
+    const finish=(ok)=>{clearTimeout(timer);socket.destroy();ok?resolve():reject(Error('broker service identity rejected'))};
+    const timer=setTimeout(()=>finish(false),5000);
+    socket.once('error',()=>finish(false));
+    socket.once('close',()=>finish(false));
+    socket.once('secureConnect',()=>finish(verifiedPeer(socket,trust)&&!signal?.aborted));
+  });
+}
+function localPost(p,route,body,authorization,signal,trust){
   if(!port(p)||!authOk(authorization))fail();
   const bytes=Buffer.from(JSON.stringify(body));
   if(bytes.length>64*1024)fail();
   return new Promise((resolve,reject)=>{
     const error=()=>reject(Error('broker upstream rejected'));
-    const q=http.request({host:'127.0.0.1',port:p,path:route,method:'POST',agent:false,signal,
+    const q=(trust?https:http).request({host:'127.0.0.1',port:p,path:route,method:'POST',agent:false,signal,
+      ...(trust?tlsOptions(trust):{}),
       headers:{Authorization:authorization,'Content-Type':'application/json','Content-Length':bytes.length}},r=>{
       if(r.statusCode===204){r.resume();resolve(null);return}
       if(r.statusCode!==200){reject(new UpstreamHttpError(r.statusCode));r.destroy();return}
@@ -51,7 +83,14 @@ function localPost(p,route,body,authorization,signal){
       r.on('end',()=>{try{resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))}catch{error()}});
     });
     const timer=setTimeout(()=>{q.destroy();error()},8000);
-    q.on('error',error);q.on('close',()=>clearTimeout(timer));q.end(bytes);
+    q.on('error',error);q.on('close',()=>{clearTimeout(timer);bytes.fill(0)});
+    if(trust){
+      // Never flush headers/body to the socket before authenticated TLS.
+      q.once('socket',socket=>socket.once('secureConnect',()=>{
+        if(!verifiedPeer(socket,trust)||signal?.aborted){q.destroy();error();return}
+        q.end(bytes);
+      }));
+    }else q.end(bytes);
   });
 }
 const cleanHash=h=>{
@@ -71,16 +110,38 @@ const fileSize=n=>Number.isSafeInteger(n)&&n>=0;
 
 // The installed route is narrower than the historical CI-only fixture path.
 // Account policy is loaded from DPAPI by the trusted host, never supplied by
-// the worker. A service UUID identifies a host configuration; HTTP loopback
-// cannot authenticate the remote process (production activation stays locked).
+// the worker. The installed CLI requires an authenticated endpoint. Old
+// plaintext scoped fixtures are available only through the testable factory.
 const driveHosts=new Map(Object.entries({baidu:['pan.baidu.com'],ali:['www.alipan.com','www.aliyundrive.com'],
   quark:['pan.quark.cn'],'123':['www.123pan.com'],mobile:['caiyun.139.com'],tianyi:['cloud.189.cn'],
   xunlei:['pan.xunlei.com'],uc:['drive.uc.cn']}));
 const ops=['list','resolve','refresh'];
 const strictPath=p=>pathOk(p)&&!/[\p{Cc}%?#:]/u.test(p)&&p.slice(1).split('/').every(x=>!/[ .]$/.test(x));
-function scopePolicy(cfg){
+const mountOverlap=(a,b)=>a===b||a.startsWith(b+'/')||b.startsWith(a+'/');
+const canonicalMount=p=>typeof p==='string'&&p.length<=1024&&/^\/[a-z0-9_-]+(?:\/[a-z0-9_-]+)*$/.test(p);
+const canonicalMounts=a=>Array.isArray(a)&&a.length>0&&a.length<=32&&a.every(canonicalMount)&&
+  a.every((m,i)=>a.slice(0,i).every(n=>!mountOverlap(m,n)));
+const authenticatedPath=p=>strictPath(p)&&p.normalize('NFC')===p&&
+  p.slice(1).split('/').every(x=>{
+    const n=x.normalize('NFKC');
+    return x===x.trim()&&n===n.trim()&&n!=='.'&&n!=='..'&&!/[ .]$/.test(n)&&
+      !/[\p{C}\p{Zl}\p{Zp}\/\\%?#:\u2215\u2044]/u.test(n);
+  });
+function endpointPolicy(p){
+  const e=p.endpoint;
+  if(!exact(e,['account_id','service_id','drive','mount_roots','ca_pem','leaf_sha256'])||
+    e.account_id!==p.account_id||e.service_id!==p.service_id||e.drive!==p.drive||
+    !canonicalMounts(e.mount_roots)||!canonicalMounts(p.mounts)||
+    !p.mounts.every(m=>e.mount_roots.includes(m))||
+    typeof e.ca_pem!=='string'||e.ca_pem.length>8192||
+    !/^-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*$/.test(e.ca_pem)||
+    typeof e.leaf_sha256!=='string'||!/^[0-9a-f]{64}$/.test(e.leaf_sha256))fail();
+  try{new X509Certificate(e.ca_pem)}catch{fail()}
+  return {ca_pem:e.ca_pem,leaf_sha256:e.leaf_sha256};
+}
+function scopePolicy(cfg,requireAuthenticated){
   const p=cfg.scope;
-  if(!exact(p,['account_id','service_id','port','drive','mounts','operations','allowed_hosts','ttl_seconds'])||
+  if(!exact(p,['account_id','service_id','port','drive','mounts','operations','allowed_hosts','ttl_seconds','endpoint'])||
     !idOk(p.account_id)||!idOk(p.service_id)||[p.account_id,p.service_id].includes('00000000-0000-0000-0000-000000000000')||
     !port(p.port)||p.port!==cfg.port||!driveHosts.has(p.drive)||
     !Array.isArray(p.mounts)||p.mounts.length<1||p.mounts.length>32||!p.mounts.every(strictPath)||
@@ -93,20 +154,51 @@ function scopePolicy(cfg){
     !/^[\x20-\x7e]{16,16384}$/.test(cfg.token)||cfg.token.trim()!==cfg.token)fail();
   // Copy only policy values actually used during a request; no worker can
   // choose another service/drive/operation using extra fields.
-  return {operations:new Set(p.operations),mounts:[...p.mounts],deadline:performance.now()+p.ttl_seconds*1000};
+  const endpoint=Object.hasOwn(p,'endpoint')?endpointPolicy(p):null;
+  if(requireAuthenticated&&!endpoint)fail();
+  if(endpoint&&/^bearer /i.test(cfg.token)&&cfg.token.length<23)fail();
+  return {operations:new Set(p.operations),mounts:[...p.mounts],endpoint,
+    deadline:performance.now()+p.ttl_seconds*1000};
+}
+function secretVariants(values){
+  return [...new Set(values.filter(s=>typeof s==='string'&&s.length>=16).flatMap(s=>{
+    const bytes=Buffer.from(s),uri=encodeURIComponent(s);
+    return [s,s.toLowerCase(),s.toUpperCase(),uri,uri.replace(/%[0-9A-F]{2}/g,m=>m.toLowerCase()),
+      encodeURIComponent(uri),bytes.toString('base64'),bytes.toString('base64').replace(/=+$/,''),
+      bytes.toString('base64url'),bytes.toString('hex'),bytes.toString('hex').toUpperCase()];
+  }))];
 }
 function containsSecret(value,secrets){
-  // Known-secret reflection check on all worker-visible and worker-originated
-  // values, including common encodings. Not a general covert-channel detector.
-  if(typeof value==='string'){
-    let decoded=value;try{decoded=decodeURIComponent(value)}catch{}
-    return secrets.some(s=>value.includes(s)||decoded.includes(s));
+  // Bounded traversal, no arbitrary recursion or regex over unbounded data.
+  // This is known-secret reflection detection, not a covert-channel proof.
+  const pending=[value];let nodes=0,bytes=0;
+  while(pending.length){
+    if(++nodes>32768)return true;
+    const v=pending.pop();
+    if(typeof v==='string'){
+      bytes+=Buffer.byteLength(v);if(bytes>1024*1024)return true;
+      let decoded=v;
+      for(let i=0;i<3;i++){
+        if(secrets.some(s=>decoded.includes(s)))return true;
+        let next;try{next=decodeURIComponent(decoded)}catch{break}
+        if(next===decoded)break;decoded=next;
+      }
+      if(secrets.some(s=>decoded.includes(s)))return true;
+      // Base64 of a larger envelope may not contain base64(secret).
+      // Limit work; deny overly complex text rather than skipping inspection.
+      let scans=0;
+      for(const match of decoded.matchAll(/[A-Za-z0-9+/_-]{24,}(?:={0,2})/g)){
+        if(++scans>128||match[0].length>131072)return true;
+        const clear=Buffer.from(match[0],'base64').toString('utf8');
+        if(secrets.some(s=>clear.includes(s)))return true;
+      }
+    }else if(Array.isArray(v)){for(const item of v)pending.push(item)}
+    else if(record(v)){for(const [k,item] of Object.entries(v)){pending.push(k,item)}}
+    if(pending.length>32768)return true;
   }
-  if(Array.isArray(value))return value.some(v=>containsSecret(v,secrets));
-  if(record(value))return Object.entries(value).some(([k,v])=>containsSecret(k,secrets)||containsSecret(v,secrets));
   return false;
 }
-export function makeBroker(boot,request=localPost){
+export function makeBroker(boot,request=localPost,{requireAuthenticated=false}={}){
   if(!record(boot)||!port(boot.port)||boot.plugin_id!=='cloud'||!text(boot.version,64)||
      typeof boot.token!=='string'||!/^[0-9a-f]{64}$/.test(boot.token))fail();
   const cfg=boot.config;
@@ -114,7 +206,8 @@ export function makeBroker(boot,request=localPost){
      !Array.isArray(cfg.mounts)||cfg.mounts.length>128||!cfg.mounts.every(pathOk)||
      !Array.isArray(cfg.drives??[])||(cfg.drives??[]).length>8||
      !Array.isArray(cfg.handoffs??[])||(cfg.handoffs??[]).length>32)fail();
-  const scoped=Object.hasOwn(cfg,'scope')?scopePolicy(cfg):null;
+  const scoped=Object.hasOwn(cfg,'scope')?scopePolicy(cfg,requireAuthenticated):null;
+  if(requireAuthenticated&&!scoped?.endpoint)fail();
   if(scoped&&!exact(cfg,['port','token','mounts','allowed_hosts','scope','drives','handoffs']))fail();
   const hosts=checkedHosts(cfg.allowed_hosts);
   const mounts=[...cfg.mounts];
@@ -137,7 +230,10 @@ export function makeBroker(boot,request=localPost){
   const publicBoot={kind:'bootstrap',plugin_id:'cloud',version:boot.version,
     config:{mounts,allowed_hosts:hosts,drives,handoffs}};
   const grant='Bearer '+boot.token,openlistAuth=cfg.token;
-  const secrets=[boot.token,openlistAuth].flatMap(v=>[v,encodeURIComponent(v),Buffer.from(v).toString('base64'),Buffer.from(v).toString('base64url')]);
+  const secrets=secretVariants([boot.token,openlistAuth,
+    ...(/^bearer /i.test(openlistAuth)?[openlistAuth.slice(7)]:[]),
+    ...(scoped?[cfg.scope.account_id,cfg.scope.service_id]:[])]);
+  const allowedPath=p=>scoped?.endpoint?authenticatedPath(p):strictPath(p);
   if(scoped&&(cfg.token===boot.token||cfg.token==='Bearer '+boot.token||containsSecret(publicBoot,secrets)))fail();
   const controller=new AbortController();
   let registered=false,active=null,revoked=false,busy=false;
@@ -163,7 +259,8 @@ export function makeBroker(boot,request=localPost){
   // upstream completed before the socket was destroyed.
   async function scopedRequest(p,route,body,auth){
     ensureLive();
-    try{const r=await request(p,route,body,auth,scoped?controller.signal:undefined);ensureLive();return r}
+    try{const r=await request(p,route,body,auth,scoped?controller.signal:undefined,
+      p===cfg.port?scoped?.endpoint:undefined);ensureLive();return r}
     catch(e){ensureLive();throw e}
   }
   // Legacy CI path retains 03H auth semantics; strict installed mode also
@@ -185,6 +282,10 @@ export function makeBroker(boot,request=localPost){
         b.plugin_id!=='cloud'||b.version!==boot.version||b.protocol!==1||
         !Array.isArray(b.capabilities)||b.capabilities.length!==3||
         new Set(b.capabilities).size!==3||!['resolve','list','refresh'].every(x=>b.capabilities.includes(x)))fail();
+      if(scoped?.endpoint){
+        try{await verifyEndpoint(cfg.port,scoped.endpoint,controller.signal);ensureLive()}
+        catch{revoke();fail()}
+      }
       const r=await prismPost(route,b);
       if(r?.ok!==true)fail();
       registered=true;return {ok:true,protocol:1,heartbeat_seconds:10};
@@ -210,9 +311,11 @@ export function makeBroker(boot,request=localPost){
         let p;
         if(o.method==='list')p=o.path;
         else if(o.method==='resolve'&&typeof o.url==='string'&&o.url.startsWith('openlist:///')){
-          try{const u=new URL(o.url);if(!u.host&&!u.search&&!u.hash){const raw=decodeURIComponent(o.url.slice('openlist://'.length));if(raw===decodeURIComponent(u.pathname))p=raw}}catch{}
+          try{const u=new URL(o.url);if(!u.host&&!u.search&&!u.hash&&
+            (!scoped.endpoint||!/%(?:2f|5c|2e|25|00|3f|23|3a)/i.test(o.url))){
+            const raw=decodeURIComponent(o.url.slice('openlist://'.length));if(raw===decodeURIComponent(u.pathname))p=raw}}catch{}
         }else if(o.method==='refresh')p=resolvedPaths.get(o.download_id)?.path;
-        if(!scoped.operations.has(o.method)||!strictPath(p)||!inMount(p,scoped.mounts)||containsSecret(o,secrets)){
+        if(!scoped.operations.has(o.method)||!allowedPath(p)||!inMount(p,scoped.mounts)||containsSecret(o,secrets)){
           await prismPost('/v1/plugins/complete',{plugin_id:'cloud',id:r.id,reply:{kind:'error',code:'forbidden'}});
           return null;
         }
@@ -234,7 +337,7 @@ export function makeBroker(boot,request=localPost){
     }
     if(route!=='/api/fs/list'&&route!=='/api/fs/get')fail();
     if(!active||!inMount(b.path,mounts))fail();
-    if(scoped&&(!strictPath(b.path)||!scoped.operations.has(active.operation.method)||active.requested))fail();
+    if(scoped&&(!allowedPath(b.path)||!scoped.operations.has(active.operation.method)||active.requested))fail();
     let payload;
     if(route.endsWith('/list')){
       if(active.operation.method!=='list'||b.path!==active.operation.path||
@@ -255,7 +358,7 @@ export function makeBroker(boot,request=localPost){
     if(scoped){active.requested=true;await checkGrant()}
     let r;
     try{r=await scopedRequest(cfg.port,route,payload,openlistAuth)}catch(e){
-      if(scoped&&e instanceof UpstreamHttpError&&(e.status===401||e.status===403))revoke();
+      if(scoped&&(scoped.endpoint||e instanceof UpstreamHttpError&&(e.status===401||e.status===403)))revoke();
       throw e;
     }
     if(scoped){
@@ -273,8 +376,10 @@ export function makeBroker(boot,request=localPost){
         if(!record(f)||!fileName(f.name)||!fileSize(f.size)||typeof f.is_dir!=='boolean')fail();
         return {name:f.name,size:f.size,is_dir:f.is_dir};
       });
+      if(scoped?.endpoint&&(new Set(content.map(f=>f.name.normalize('NFKC').toLowerCase())).size!==content.length||
+        !content.every(f=>allowedPath(b.path+'/'+f.name))))fail();
       const data=safeOutput({code:200,data:{total:d.total,content}});
-      if(scoped&&new Set(content.map(f=>f.name)).size===content.length&&content.every(f=>strictPath(b.path+'/'+f.name))){
+      if(scoped&&new Set(content.map(f=>f.name)).size===content.length&&content.every(f=>allowedPath(b.path+'/'+f.name))){
         active.expected={kind:'listed',files:content.map(f=>({path:b.path+'/'+f.name,filename:f.name,size:f.size,is_dir:f.is_dir}))};
       }
       return data;
@@ -310,7 +415,7 @@ export function makeBroker(boot,request=localPost){
   async function guardedCall(route,body){
     if(!scoped)return call(route,body);
     if(busy)fail();busy=true;
-    try{return safeOutput(await call(route,body))}finally{busy=false}
+    try{const value=await call(route,body);ensureLive();return safeOutput(value)}finally{busy=false}
   }
   return {publicBoot,call:guardedCall,cancel(){if(scoped)revoke()},get revoked(){return revoked}};
 }
@@ -401,7 +506,7 @@ export async function runBrokerSession(child,broker,log=stageLog,signal){
         log('authorization_lost',{seq,route});
         // Keep the existing protocol: final negative response, then EOF.
         // EOF is an actual native shutdown trigger in the worker launcher.
-        try{await send(response)}finally{closeInput('prism_authorization_lost')}
+        try{await send({kind:'response',ok:false})}finally{closeInput('prism_authorization_lost')}
       }else await send(response);
     }
   }catch{
@@ -419,24 +524,24 @@ export async function runBrokerSession(child,broker,log=stageLog,signal){
 // Reject extra frames; never log raw bytes or parser errors.
 export function supervisedBootstrap(stream,controller){
   return new Promise((resolve,reject)=>{
-    let pending=Buffer.alloc(0),ready=false;
-    const invalid=()=>{pending.fill(0);pending=Buffer.alloc(0);controller.abort();if(!ready)reject(Error('invalid supervised bootstrap'))};
+    const pending=Buffer.alloc(65536);let length=0,ready=false;
+    const invalid=()=>{pending.fill(0);length=0;controller.abort();if(!ready)reject(Error('invalid supervised bootstrap'))};
     stream.on('data',c=>{
       if(controller.signal.aborted)return;
       if(ready){if(c.length)invalid();return}
       const b=Buffer.from(c);
-      if(pending.length+b.length>65536){invalid();return}
-      pending=Buffer.concat([pending,b]);
-      const i=pending.indexOf(10);
+      if(length+b.length>pending.length){b.fill(0);invalid();return}
+      b.copy(pending,length);length+=b.length;b.fill(0);
+      const i=pending.subarray(0,length).indexOf(10);
       if(i<0)return;
-      if(i!==pending.length-1){invalid();return}
+      if(i!==length-1){invalid();return}
       let boot;
       try{boot=JSON.parse(pending.subarray(0,i).toString('utf8'))}catch{invalid();return}
-      pending.fill(0);pending=Buffer.alloc(0);ready=true;resolve(boot);
+      pending.fill(0);length=0;ready=true;resolve(boot);
     });
     stream.on('error',invalid);
-    stream.on('end',()=>{controller.abort();if(!ready)reject(Error('missing supervised bootstrap'))});
-    stream.on('close',()=>{controller.abort();if(!ready)reject(Error('closed supervised bootstrap'))});
+    stream.on('end',()=>{pending.fill(0);controller.abort();if(!ready)reject(Error('missing supervised bootstrap'))});
+    stream.on('close',()=>{pending.fill(0);controller.abort();if(!ready)reject(Error('closed supervised bootstrap'))});
   });
 }
 
@@ -485,7 +590,7 @@ async function main(){
       boot=JSON.parse(Buffer.concat(chunks).toString('utf8'));
     }
     if((mode==='--scoped-session')!==Object.hasOwn(boot?.config??{},'scope'))fail();
-    const broker=makeBroker(boot);
+    const broker=makeBroker(boot,localPost,{requireAuthenticated:mode==='--scoped-session'});
     stageLog('bootstrap_received');
     const child=launchSandbox({entry:join(root,'src','sandbox-worker.mjs'),
         adapter:join(root,'src','sandbox-adapter.mjs'),stopOnInputEof:true,captureDiagnostics:supervised});

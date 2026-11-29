@@ -2,6 +2,9 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import http from 'node:http';
+import https from 'node:https';
+import {createInterface} from 'node:readline';
+import {tlsFixture} from './plugin-sandbox-stage04b03b02-tls-fixture.mjs';
 import {spawn,spawnSync} from 'node:child_process';
 import {Readable,PassThrough} from 'node:stream';
 import {constants as fsConstants} from 'node:fs';
@@ -854,4 +857,261 @@ test('03B strict upstream auth denial and reflected list secrets fail closed',as
   await b.call('/v1/plugins/poll',pollBody);status=403;body={code:403,secret:scopedSecret};
   await assert.rejects(b.call('/api/fs/list',listBody));assert.equal(b.revoked,true);
   const before=upstream.calls.length;await assert.rejects(b.call('/v1/plugins/poll',pollBody));assert.equal(upstream.calls.length,before);
+});
+
+// 04B-03B-02 authenticated endpoint gates. Use actual TLS sockets and actual
+// loopback HTTP IPC. Certificates and secrets are synthetic CI-only fixtures.
+function authenticatedBoot(ipc,service,changes={}){
+  const b=scopedBoot(ipc,service);
+  b.config.scope.endpoint={account_id:accountId,service_id:serviceId,drive:'baidu',
+    mount_roots:['/fixture'],ca_pem:tlsFixture.ca,leaf_sha256:tlsFixture.good.sha256,...changes};
+  return b;
+}
+const authenticatedBroker=b=>makeBroker(b,undefined,{requireAuthenticated:true});
+async function listen03B02(t,server,p=0){
+  const sockets=new Set();
+  server.on('connection',s=>{sockets.add(s);s.once('close',()=>sockets.delete(s))});
+  await new Promise((ok,bad)=>{server.once('error',bad);server.listen(p,'127.0.0.1',ok)});
+  const close=()=>new Promise(ok=>{
+    if(!server.listening){ok();return}
+    server.close(ok);for(const s of sockets)s.destroy();
+  });
+  t.after(close);
+  return {port:server.address().port,close};
+}
+async function https03B02(t,kind,handle,p=0){
+  const calls=[];
+  const server=https.createServer({cert:tlsFixture[kind].cert,key:tlsFixture[kind].key,minVersion:'TLSv1.2'},(req,res)=>{
+    const chunks=[];
+    req.on('data',c=>chunks.push(c));
+    req.on('end',()=>{
+      calls.push({route:req.url,auth:req.headers.authorization});
+      let body;try{body=JSON.parse(Buffer.concat(chunks).toString())}catch{res.writeHead(400).end();return}
+      handle(req,res,body);
+    });
+  });
+  const listener=await listen03B02(t,server,p);
+  return {...listener,calls};
+}
+function list03B02(res,name='文件.bin',extra={}){
+  res.writeHead(200,{'content-type':'application/json'});
+  res.end(JSON.stringify({code:200,data:{total:1,content:[{name,size:9,is_dir:false,...extra}]}}));
+}
+function ipc03B02(t,job){
+  return httpFixture(t,r=>{
+    if(r.endsWith('/poll'))return [200,job()];
+    if(r.endsWith('/complete'))return [200,{ok:true}];
+    return [200,{ok:true}];
+  });
+}
+test('03B02 trusted authority rejects absent identity, mismatched owner and ambiguous roots',()=>{
+  assert.throws(()=>authenticatedBroker(scopedBoot()));
+  for(const patch of [
+    {account_id:serviceId},{service_id:accountId},{drive:'ali'},
+    {mount_roots:['/other']},{mount_roots:['/fixture','/fixture/child']},
+    {mount_roots:['/Fixture']},{mount_roots:['/fixture//child']},
+    {mount_roots:['/fixture/%2e']},{mount_roots:['/fixture/..']},
+    {ca_pem:'not a certificate'},{leaf_sha256:'invalid'},
+  ])assert.throws(()=>authenticatedBroker(authenticatedBoot(1234,5244,patch)),/broker rejected/);
+  const weak=authenticatedBoot(1234,5244);weak.config.token='Bearer 123456789';
+  assert.throws(()=>authenticatedBroker(weak));
+  const good=authenticatedBroker(authenticatedBoot(1234,5244));
+  assertNoSecret(good.publicBoot);
+  assert.ok(!JSON.stringify(good.publicBoot).includes(tlsFixture.good.sha256));
+  assert.ok(!JSON.stringify(good.publicBoot).includes('CERTIFICATE'));
+});
+
+test('03B02 actual pinned TLS succeeds, Unicode listing projected and private fields removed',{timeout:15000},async t=>{
+  const ipc=await ipc03B02(t,()=>({id,operation:{method:'list',path:'/fixture'}}));
+  const upstream=await https03B02(t,'good',(_req,res)=>list03B02(res,'文件.bin',{secret:scopedSecret,account_id:accountId}));
+  const broker=authenticatedBroker(authenticatedBoot(ipc.port,upstream.port));
+  await broker.call('/v1/plugins/register',registerBody);
+  assert.equal(upstream.calls.length,0,'preflight must not send HTTP');
+  await broker.call('/v1/plugins/poll',pollBody);
+  const result=await broker.call('/api/fs/list',listBody);
+  assert.deepEqual(result,{code:200,data:{total:1,content:[{name:'文件.bin',size:9,is_dir:false}]}});
+  assertNoSecret(result);
+  assert.equal(upstream.calls.length,1);
+  assert.ok(upstream.calls[0].auth===scopedSecret,'expected only the scoped account header');
+  await broker.call('/v1/plugins/complete',{plugin_id:'cloud',id,reply:{kind:'listed',files:[{path:'/fixture/文件.bin',filename:'文件.bin',size:9,is_dir:false}]}});
+});
+
+test('03B02 wrong leaf, wrong SAN, wrong CA and plaintext endpoint never get HTTP auth',{timeout:25000},async t=>{
+  const ipc=await ipc03B02(t,()=>null);
+  for(const [kind,patch] of [
+    ['rogue',{}],['wrongname',{leaf_sha256:tlsFixture.wrongname.sha256}],
+    ['good',{ca_pem:tlsFixture.rogue.cert}],
+  ]){
+    const up=await https03B02(t,kind,(_req,res)=>list03B02(res));
+    const broker=authenticatedBroker(authenticatedBoot(ipc.port,up.port,patch));
+    await assert.rejects(broker.call('/v1/plugins/register',registerBody),/broker rejected/);
+    assert.equal(broker.revoked,true);assert.equal(up.calls.length,0);
+    await up.close();
+  }
+  let requests=0;
+  const plain=await listen03B02(t,http.createServer((_req,res)=>{requests++;res.end('{}')}));
+  const broker=authenticatedBroker(authenticatedBoot(ipc.port,plain.port));
+  await assert.rejects(broker.call('/v1/plugins/register',registerBody));
+  assert.equal(broker.revoked,true);assert.equal(requests,0);
+  assert.equal(ipc.calls.length,0,'no registration with unauthenticated peer');
+});
+
+test('03B02 same-port replacement after registration is refused before authorization',{timeout:15000},async t=>{
+  const ipc=await ipc03B02(t,()=>({id,operation:{method:'list',path:'/fixture'}}));
+  const original=await https03B02(t,'good',(_req,res)=>list03B02(res));
+  const broker=authenticatedBroker(authenticatedBoot(ipc.port,original.port));
+  await broker.call('/v1/plugins/register',registerBody);
+  await broker.call('/v1/plugins/poll',pollBody);
+  await original.close();
+  const impostor=await https03B02(t,'rogue',(_req,res)=>list03B02(res),original.port);
+  await assert.rejects(broker.call('/api/fs/list',listBody));
+  assert.equal(broker.revoked,true);assert.equal(impostor.calls.length,0);
+  await assert.rejects(broker.call('/v1/plugins/heartbeat',pollBody));
+});
+
+test('03B02 path boundary and encoded resolve ambiguity never reach authenticated upstream',{timeout:15000},async t=>{
+  let job;
+  const ipc=await ipc03B02(t,()=>job);
+  const up=await https03B02(t,'good',(_req,res)=>list03B02(res));
+  const broker=authenticatedBroker(authenticatedBoot(ipc.port,up.port));
+  await broker.call('/v1/plugins/register',registerBody);
+  for(const path of ['/fixture-other','/fixture/../private','/fixture/％2e','/fixture/．．',
+    '/fixture/／private','/fixture/ private','/fixture/private\u202e','/fixture/cafe\u0301','/Fixture']){
+    job={id,operation:{method:'list',path}};
+    assert.equal(await broker.call('/v1/plugins/poll',pollBody),null);
+  }
+  for(const url of ['openlist:///fixture%2Fprivate','openlist:///fixture/%2e%2e/private','openlist:///fixture/%252e']){
+    job={id,operation:{method:'resolve',url}};
+    assert.equal(await broker.call('/v1/plugins/poll',pollBody),null);
+  }
+  assert.equal(up.calls.length,0);
+});
+
+test('03B02 authenticated result projection rejects nested encodings and private identifiers',{timeout:20000},async t=>{
+  const ipc=await ipc03B02(t,()=>({id,operation:{method:'list',path:'/fixture'}}));
+  let reflected;
+  const up=await https03B02(t,'good',(_req,res)=>list03B02(res,reflected));
+  for(const candidate of [accountId,serviceId,Buffer.from(scopedSecret).toString('hex'),
+    Buffer.from('envelope:'+scopedSecret+':tail').toString('base64'),
+    encodeURIComponent(encodeURIComponent(scopedSecret.replaceAll('-', '%2d')))]){
+    reflected=candidate;
+    const broker=authenticatedBroker(authenticatedBoot(ipc.port,up.port));
+    await broker.call('/v1/plugins/register',registerBody);
+    await broker.call('/v1/plugins/poll',pollBody);
+    await assert.rejects(broker.call('/api/fs/list',listBody),/broker rejected/);
+    await assert.rejects(broker.call('/v1/plugins/complete',{plugin_id:'cloud',id,
+      reply:{kind:'listed',files:[{path:'/fixture/file.bin',filename:'file.bin',size:9,is_dir:false}]}}));
+    broker.cancel();
+  }
+});
+
+test('03B02 authenticated in-flight cancellation discards late result',{timeout:15000},async t=>{
+  const ipc=await ipc03B02(t,()=>({id,operation:{method:'list',path:'/fixture'}}));
+  let entered,closed;
+  const reached=new Promise(ok=>{entered=ok});
+  const ended=new Promise(ok=>{closed=ok});
+  let timer;
+  const up=await https03B02(t,'good',(_req,res)=>{
+    res.on('close',()=>{clearTimeout(timer);closed()});
+    entered();
+    timer=setTimeout(()=>list03B02(res,scopedSecret),5000);
+  });
+  t.after(()=>clearTimeout(timer));
+  const broker=authenticatedBroker(authenticatedBoot(ipc.port,up.port));
+  await broker.call('/v1/plugins/register',registerBody);
+  await broker.call('/v1/plugins/poll',pollBody);
+  const pending=broker.call('/api/fs/list',listBody);
+  const rejected=assert.rejects(pending);
+  await reached;
+  broker.cancel();
+  await rejected;await ended;
+  assert.equal(broker.revoked,true);
+  await assert.rejects(broker.call('/v1/plugins/complete',{plugin_id:'cloud',id,reply:{kind:'error',code:'unavailable'}}));
+  assert.equal(ipc.calls.filter(r=>r.endsWith('/complete')).length,0);
+});
+
+test('03B02 actual TLS fixture proxy preserves original HTTP contract and stops on EOF',{timeout:15000},async t=>{
+  // Mirrors the test-only front end launched by the Rust Windows test.
+  const backend=await httpFixture(t,()=>[200,{code:200,data:{total:1,content:[{name:'file.bin',size:9,is_dir:false}]}}]);
+  const fixture=spawn(process.execPath,[fileURLToPath(new URL('./plugin-sandbox-stage04b03b02-tls-fixture.mjs',import.meta.url)),String(backend.port)],
+    {stdio:['pipe','pipe','ignore']});
+  t.after(()=>{if(fixture.exitCode===null&&fixture.signalCode===null)fixture.kill()});
+  const exited=new Promise(ok=>fixture.once('close',ok));
+  const lines=createInterface({input:fixture.stdout});
+  const iterator=lines[Symbol.asyncIterator]();
+  const {value}=await iterator.next();
+  const meta=JSON.parse(value);
+  const ipc=await ipc03B02(t,()=>({id,operation:{method:'list',path:'/fixture'}}));
+  const broker=authenticatedBroker(authenticatedBoot(ipc.port,meta.port,{ca_pem:meta.ca_pem,leaf_sha256:meta.leaf_sha256}));
+  await broker.call('/v1/plugins/register',registerBody);
+  await broker.call('/v1/plugins/poll',pollBody);
+  assert.equal((await broker.call('/api/fs/list',listBody)).data.content[0].name,'file.bin');
+  assert.deepEqual(backend.calls,['/api/fs/list']);
+  fixture.stdin.end();
+  assert.equal(await exited,0);
+  lines.close();
+});
+
+test('03B02 authenticated resolve rejects encoded URL secrets and unsupported headers',{timeout:20000},async t=>{
+  const ipc=await ipc03B02(t,()=>({id,operation:{method:'resolve',url:'openlist:///fixture/file.bin'}}));
+  let url,header;
+  const up=await https03B02(t,'good',(_req,res)=>{
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({code:200,data:{name:'file.bin',size:9,is_dir:false,raw_url:url,
+      header,hashinfo:{SHA256:'b'.repeat(64)},ignored_secret:scopedSecret}}));
+  });
+  for(const [candidate,h] of [
+    ['https://pan.baidu.com/file?token='+Buffer.from('envelope:'+scopedSecret+':tail').toString('base64url'),''],
+    ['https://pan.baidu.com/file?q='+Buffer.from(scopedSecret).toString('hex'),''],
+    ['https://pan.baidu.com/file?q='+encodeURIComponent(encodeURIComponent(scopedSecret.replaceAll('-', '%2d'))),''],
+    ['https://pan.baidu.com/file?q='+accountId.toUpperCase(),''],
+    ['https://pan.baidu.com/file','synthetic-header-not-to-worker'],
+  ]){
+    url=candidate;header=h;
+    const b=authenticatedBroker(authenticatedBoot(ipc.port,up.port));
+    await b.call('/v1/plugins/register',registerBody);
+    await b.call('/v1/plugins/poll',pollBody);
+    await assert.rejects(b.call('/api/fs/get',getBody),/broker rejected/);
+    b.cancel();
+  }
+  url='https://pan.baidu.com/file?v=1';header='';
+  const b=authenticatedBroker(authenticatedBoot(ipc.port,up.port));
+  await b.call('/v1/plugins/register',registerBody);
+  await b.call('/v1/plugins/poll',pollBody);
+  assertNoSecret(await b.call('/api/fs/get',getBody));
+  await b.call('/v1/plugins/complete',{plugin_id:'cloud',id,
+    reply:{kind:'resolved',file:{direct_url:url,filename:'file.bin',size:9,expires_at:null}}});
+});
+
+test('03B02 real child sees only redacted HTTPS authorization failure',{timeout:15000},async t=>{
+  const ipc=await ipc03B02(t,()=>({id,operation:{method:'list',path:'/fixture'}}));
+  const upstream=await https03B02(t,'good',(_req,res)=>{
+    res.writeHead(403,{'content-type':'application/json'});
+    res.end(JSON.stringify({error:scopedSecret,account_id:accountId,service_id:serviceId}));
+  });
+  const b=authenticatedBroker(authenticatedBoot(ipc.port,upstream.port));
+  const events=[],frames=[];
+  const program=`import {createInterface} from 'node:readline';
+    const rl=createInterface({input:process.stdin});let n=0;const send=x=>process.stdout.write(JSON.stringify(x)+'\\n');
+    rl.on('line',line=>{
+      const msg=JSON.parse(line);console.error(line);n++;
+      if(n===1&&msg.kind==='bootstrap')send(${JSON.stringify(requestFrame('/v1/plugins/register',registerBody))});
+      else if(n===2&&msg.ok===true)send(${JSON.stringify(requestFrame('/v1/plugins/poll',pollBody))});
+      else if(n===3&&msg.ok===true)send(${JSON.stringify(requestFrame('/api/fs/list',listBody))});
+      else if(n===4&&msg.kind==='response'&&msg.ok===false&&Object.keys(msg).length===2){}
+      else process.exitCode=7;
+    });
+    rl.on('close',()=>{process.exitCode=n===4&&process.exitCode!==7?1:7});`;
+  const child=spawn(process.execPath,['--input-type=module','--eval',program],{stdio:['pipe','pipe','pipe']});
+  t.after(()=>{if(child.exitCode===null&&child.signalCode===null)child.kill()});
+  child.stderr.on('data',c=>frames.push(String(c)));
+  const end=await runBrokerSession(child,b,(phase,fields)=>events.push({phase,fields}));
+  assert.equal(end.code,1);
+  assert.equal(end.revoked,true);
+  assert.equal(end.reason,'prism_authorization_lost');
+  assert.equal(upstream.calls.length,1);
+  assertNoSecret(events);assertNoSecret(frames);
+  assert.ok(!frames.join('').includes('CERTIFICATE'));
+  assert.ok(!frames.join('').includes(tlsFixture.good.sha256));
+  assert.equal(ipc.calls.filter(r=>r.endsWith('/complete')).length,0);
 });
