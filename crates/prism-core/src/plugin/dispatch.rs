@@ -51,6 +51,27 @@ struct Completion {
     reply: Reply
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobCheck {
+    plugin_id: String,
+    id: String,
+}
+
+// Trusted broker uses this existing IPC listener before/after an upstream
+// request. No new grant, no lease renewal, no worker-controlled authority.
+async fn check_job(
+    State(r):State<Arc<PluginRegistry>>,
+    h:HeaderMap,Json(b):Json<JobCheck>
+)->Result<Json<serde_json::Value>,StatusCode>{
+    let mut all=r.sessions.lock();
+    let s=auth(&mut all,&b.plugin_id,bearer(&h)?)?;
+    if !s.work.slot.as_ref().is_some_and(|q|q.id==b.id && q.op.is_none() && !q.tx.is_closed()) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(serde_json::json!({"ok":true})))
+}
+
 fn path_ok(s:&str)->bool {
     s.len()<=1024
         && s.starts_with('/')
@@ -190,7 +211,7 @@ async fn complete(
 )->Result<StatusCode,StatusCode>{
     let mut all=r.sessions.lock();
     let s=auth(&mut all,&b.plugin_id,bearer(&h)?)?;
-    if !s.work.slot.as_ref().is_some_and(|q|q.id==b.id && q.op.is_none()){
+    if !s.work.slot.as_ref().is_some_and(|q|q.id==b.id && q.op.is_none() && !q.tx.is_closed()){
         return Err(StatusCode::NOT_FOUND)
     }
     let q=s.work.slot.take().unwrap();
@@ -206,6 +227,7 @@ pub(super) fn routes(r:Arc<PluginRegistry>)->Router{
     Router::new()
         .route("/v1/plugins/poll",post(poll))
         .route("/v1/plugins/complete",post(complete))
+        .route("/v1/plugins/check_job",post(check_job))
         .layer(DefaultBodyLimit::max(64*1024))
         .with_state(r)
 }

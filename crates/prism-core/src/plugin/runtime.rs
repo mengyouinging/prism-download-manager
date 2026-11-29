@@ -22,6 +22,7 @@ impl End {
 struct Session {
     cancel: CancellationToken,
     task: JoinHandle<End>,
+    grant: Option<(String, SessionToken)>,
 }
 #[derive(Default)]
 struct State {
@@ -29,6 +30,8 @@ struct State {
     last_end: Option<End>,
     #[cfg(windows)]
     install_lease: Option<Arc<super::installation::Prepared>>,
+    #[cfg(windows)]
+    account_lease: Option<Arc<windows::AccountLease>>,
 }
 
 pub(crate) struct Runtime {
@@ -36,11 +39,14 @@ pub(crate) struct Runtime {
     registry: Arc<PluginRegistry>,
     closing: CancellationToken,
     state: Mutex<State>,
+    #[cfg(windows)]
+    account_gate: Mutex<()>,
 }
 
 impl Runtime {
     pub(crate) fn new(port: u16, registry: Arc<PluginRegistry>) -> Self {
-        Self { port, registry, closing: CancellationToken::new(), state: Mutex::new(State::default()) }
+        Self { port, registry, closing: CancellationToken::new(), state: Mutex::new(State::default()),
+            #[cfg(windows)] account_gate: Mutex::new(()) }
     }
 
     /// Permanently disable new sessions. Safe to call from synchronous Drop.
@@ -49,15 +55,24 @@ impl Runtime {
     /// Await the actor instead of abandoning a child's wait future. Keep the
     /// task in the slot until observed, even if this caller is cancelled.
     pub(crate) async fn stop(&self) -> Option<End> {
+        #[cfg(windows)]
+        let _gate = self.account_gate.lock().await;
+        self.stop_inner().await
+    }
+
+    async fn stop_inner(&self) -> Option<End> {
         let mut state = self.state.lock().await;
         let session = state.session.as_mut()?;
+        // Invalidate the exact generation before signalling the actor. The
+        // actor's eventual Drop can never revoke a replacement grant.
+        if let Some((id,token)) = &session.grant { self.registry.revoke_grant(id,token.wire()); }
         session.cancel.cancel();
         let result = (&mut session.task).await.unwrap_or(End::Unconfirmed);
         state.session = None;
         state.last_end = Some(result);
         if !result.cleanup_confirmed() { self.close(); }
         #[cfg(windows)]
-        if result.cleanup_confirmed() { state.install_lease = None; }
+        if result.cleanup_confirmed() { state.install_lease = None; state.account_lease = None; }
         Some(result)
     }
 }
@@ -82,7 +97,7 @@ impl Drop for Grant {
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use crate::plugin::{installation, credentials::{self, BrokerSettings, OpenListAccount, Vault}};
+    use crate::plugin::{installation, credentials::{self, AccountPolicy, OpenListAccount, OpenListAuthorization, Vault}};
     use serde::{Deserialize, Serialize};
     #[cfg(test)]
     use serde_json::{Value, json};
@@ -98,6 +113,19 @@ mod windows {
     const STOP_DEADLINE: Duration = Duration::from_secs(25);
     const REAP_DEADLINE: Duration = Duration::from_secs(5);
     type R<T> = Result<T, &'static str>;
+
+    // Retain the verified exclusive DPAPI store lock across execution and
+    // native cleanup. Direct Vault writes (including another Core instance)
+    // cannot replace a live account snapshot. Only the runtime mutation path
+    // can stop the matching account before opening the store for mutation.
+    pub(super) struct AccountLease {
+        _vault: Vault,
+        root: PathBuf,
+        account: OpenListAccount,
+        service_id: uuid::Uuid,
+        port: u16,
+        drive: credentials::Drive,
+    }
 
     /// Explicit host-provisioned paths and a runtime digest. In this batch
     /// ONLY CI constructs this input, from setup-node and checked-out sources.
@@ -151,36 +179,111 @@ mod windows {
         /// host-only OpenList config. Never expose this to the webview.
         #[cfg(test)]
         async fn start(&self, inputs: HostInputs, manifest: Manifest, config: Value) -> R<()> {
+            let _gate = self.account_gate.lock().await;
             if !config.is_object() { return Err("invalid launch input"); }
-            self.start_inner(inputs, manifest, config, None).await
+            self.start_inner(inputs, manifest, config, None, None, None).await
         }
 
         /// The installed path cannot accept arbitrary executable paths or
         /// caller-supplied digests. A verified lease is retained by the runtime
         /// and its actor until confirmed cleanup (or process shutdown).
         pub(crate) async fn start_installed(&self, root: PathBuf, data_root: PathBuf,
-                                            account: OpenListAccount, settings: BrokerSettings) -> R<()> {
-            // Account authorization is obtained only from the host vault.
-            // This API cannot accept a raw caller-supplied JSON token. The
-            // vault lock is released before launch; live credential changes
-            // and revocation are a separate 04B-03B gate.
-            let (prepared, auth) = tokio::task::spawn_blocking(move || {
+                                            account: OpenListAccount, service_id: uuid::Uuid) -> R<()> {
+            let _gate = self.account_gate.lock().await;
+            // Observe a finished previous actor before acquiring the store lock.
+            {
+                let state = self.state.lock().await;
+                if self.closing.is_cancelled() { return Err("runtime closed"); }
+                if state.session.as_ref().is_some_and(|s| !s.task.is_finished()) { return Err("session active"); }
+            }
+            if self.stop_inner().await.is_some_and(|e| !e.cleanup_confirmed()) { return Err("previous cleanup unconfirmed"); }
+            let (prepared, account_lease, policy, auth) = tokio::task::spawn_blocking(move || {
                 let prepared = installation::prepare(&root)?;
                 let vault = Vault::open(&data_root).map_err(|_| "credential vault unavailable")?;
-                let auth = vault.load_openlist(account).map_err(|_| "account authorization unavailable")?;
-                Ok::<_, &'static str>((prepared, auth))
+                let (policy,auth) = vault.load_scoped(account).map_err(|_| "account authorization unavailable")?;
+                if policy.service_id != service_id { return Err("service identity mismatch"); }
+                let lease = AccountLease { _vault: vault, root:data_root, account, service_id, port:policy.port, drive:policy.drive };
+                Ok::<_, &'static str>((prepared,lease,policy,auth))
             }).await.map_err(|_| "installation preparation failed")??;
             let lease = Arc::new(prepared);
+            let manifest = lease.manifest();
+            if policy.port == self.port || !policy.allowed_hosts.iter().all(|h| manifest.allowed_domains.contains(h))
+                || !policy.operations.iter().all(|c| manifest.capabilities.contains(c)) {
+                return Err("scope exceeds installed manifest");
+            }
             let dir = lease.root();
             let inputs = HostInputs {
                 node: dir.join("host/node.exe"), node_sha256: installation::NODE_SHA.into(),
                 broker: dir.join("host/plugin-broker.mjs"), cloud_root: dir.join("cloud"),
             };
-            self.start_inner(inputs, lease.manifest(), settings.wire(&auth), Some(lease)).await
+            let lifetime = Duration::from_secs(policy.ttl_seconds);
+            self.start_inner(inputs, manifest, policy.wire(account,&auth), Some(lease),
+                Some(Arc::new(account_lease)), Some(lifetime)).await
+        }
+
+        // All internal account changes serialize against launch and shutdown.
+        // An unrelated account/service cannot stop this session. A matching
+        // update/delete first invalidates the grant and waits for native cleanup;
+        // no new credential is committed if cleanup is unconfirmed.
+        async fn release_account(&self, root: &Path, account: OpenListAccount, service_id: uuid::Uuid) -> R<()> {
+            {
+                let state = self.state.lock().await;
+                if self.closing.is_cancelled() { return Err("runtime closed"); }
+                if let Some(a) = &state.account_lease {
+                    if a.root.as_path() != root || a.account != account || a.service_id != service_id {
+                        return Err("account or service mismatch");
+                    }
+                } else if state.session.is_some() { return Err("unrelated session active"); }
+            }
+            if self.stop_inner().await.is_some_and(|e| !e.cleanup_confirmed()) { return Err("cleanup unconfirmed"); }
+            Ok(())
+        }
+        pub(crate) async fn update_openlist(&self, root: PathBuf, account: OpenListAccount,
+                                             policy: AccountPolicy, auth: OpenListAuthorization) -> R<()> {
+            let _gate = self.account_gate.lock().await;
+            policy.validate().map_err(|_| "invalid account policy")?;
+            if policy.port == self.port || account.0.is_nil() || auth.wire().len()<16 { return Err("invalid account policy"); }
+            {
+                let state=self.state.lock().await;
+                if state.account_lease.as_ref().is_some_and(|a| a.port!=policy.port || a.drive!=policy.drive) {
+                    return Err("service endpoint or drive mismatch");
+                }
+            }
+            self.release_account(&root,account,policy.service_id).await?;
+            tokio::task::spawn_blocking(move || {
+                let mut vault=Vault::open(&root).map_err(|_| "credential vault unavailable")?;
+                // Rebinding an existing account to another service requires
+                // explicit deletion and a new account; never silently change it.
+                match vault.load_scoped(account) {
+                    Ok((old,_)) if old.service_id != policy.service_id || old.port != policy.port || old.drive != policy.drive => return Err("service identity mismatch"),
+                    Ok(_) | Err(credentials::Error::Missing) => (),
+                    Err(_) => return Err("existing account unavailable"),
+                }
+                vault.save_scoped(account,&policy,&auth).map_err(|_| "account update failed")
+            }).await.map_err(|_| "account update failed")?
+        }
+        pub(crate) async fn revoke_openlist(&self, root: PathBuf, account: OpenListAccount, service_id: uuid::Uuid) -> R<()> {
+            let _gate = self.account_gate.lock().await;
+            self.release_account(&root,account,service_id).await
+        }
+        // Local logout removes the record, not the remote OpenList account.
+        pub(crate) async fn logout_openlist(&self, root: PathBuf, account: OpenListAccount, service_id: uuid::Uuid) -> R<()> {
+            let _gate = self.account_gate.lock().await;
+            self.release_account(&root,account,service_id).await?;
+            tokio::task::spawn_blocking(move || {
+                let mut vault=Vault::open(&root).map_err(|_| "credential vault unavailable")?;
+                match vault.load_scoped(account) {
+                    Ok((old,_)) if old.service_id == service_id => (),
+                    Err(credentials::Error::Missing) => return Ok(()),
+                    _ => return Err("account or service mismatch"),
+                }
+                vault.delete_openlist(account).map_err(|_| "account deletion failed")
+            }).await.map_err(|_| "account deletion failed")?
         }
 
         async fn start_inner<C: Serialize>(&self, inputs: HostInputs, manifest: Manifest, config: C,
-                             lease: Option<Arc<installation::Prepared>>) -> R<()> {
+                             lease: Option<Arc<installation::Prepared>>, account_lease: Option<Arc<AccountLease>>,
+                             lifetime: Option<Duration>) -> R<()> {
             let mut state = self.state.lock().await;
             if self.closing.is_cancelled() { return Err("runtime closed"); }
             if let Some(old) = state.session.as_mut() {
@@ -190,6 +293,7 @@ mod windows {
                 state.last_end = Some(end);
                 if !end.cleanup_confirmed() { self.close(); return Err("previous cleanup unconfirmed"); }
                 state.install_lease = None;
+                state.account_lease = None;
             }
             if manifest.id != "cloud" { return Err("invalid launch input"); }
             // Hash files off the async executor. Keep the admission lock so
@@ -199,7 +303,7 @@ mod windows {
             if self.closing.is_cancelled() { return Err("runtime closed"); }
             let grant = Grant {
                 registry: self.registry.clone(), id: manifest.id.clone(),
-                token: self.registry.authorize_exclusive(manifest.clone()).map_err(|_| "grant rejected")?,
+                token: self.registry.authorize_bounded(manifest.clone(), true, lifetime).map_err(|_| "grant rejected")?,
             };
             // Serialize directly to a wiping buffer (no intermediate JSON
             // Value containing either token in the installed launch path).
@@ -213,7 +317,7 @@ mod windows {
             // A fixed broker mode, not a shell command. Clear ambient secrets;
             // the host-only bootstrap goes over stdin, never CLI or a file.
             let mut cmd = Command::new(&inputs.node);
-            cmd.arg(&inputs.broker).arg("--supervised-session").arg(&inputs.cloud_root)
+            cmd.arg(&inputs.broker).arg(if account_lease.is_some() { "--scoped-session" } else { "--supervised-session" }).arg(&inputs.cloud_root)
                 .current_dir(inputs.broker.parent().ok_or("broker directory missing")?)
                 .env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
                 .kill_on_drop(true).creation_flags(0x08000000); // CREATE_NO_WINDOW
@@ -226,14 +330,18 @@ mod windows {
             let stop = cancel.clone();
             let closing = self.closing.clone();
             let actor_lease = lease.clone();
+            let actor_account = account_lease.clone();
+            let session_grant = Some((grant.id.clone(),grant.token.duplicate()));
             let task = tokio::spawn(async move {
                 let _lease = actor_lease;
+                let _account = actor_account;
                 let end = supervise(child, grant, boot, stop, closing.clone()).await;
                 if !end.cleanup_confirmed() { closing.cancel(); }
                 end
             });
             state.install_lease = lease;
-            state.session = Some(Session { cancel, task });
+            state.account_lease = account_lease;
+            state.session = Some(Session { cancel, task, grant:session_grant });
             Ok(())
         }
     }
@@ -359,9 +467,10 @@ mod windows {
         fn config(port: u16) -> Value {
             json!({"port":port,"token":"synthetic-openlist-only","mounts":["/fixture"],"allowed_hosts":["cdn.example.com"],"drives":[],"handoffs":[]})
         }
-        fn installed_settings(port: u16) -> BrokerSettings {
-            BrokerSettings { port, mounts: vec!["/fixture".into()], allowed_hosts: vec!["cdn.example.com".into()],
-                drives: vec![], handoffs: vec![] }
+        fn installed_policy(port: u16, service_id: uuid::Uuid) -> AccountPolicy {
+            AccountPolicy { service_id, port, drive:credentials::Drive::Baidu, mounts: vec!["/fixture".into()],
+                operations:vec![Capability::List,Capability::Resolve,Capability::Refresh],
+                allowed_hosts: vec!["pan.baidu.com".into()], ttl_seconds:90 }
         }
         #[tokio::test]
         #[ignore = "Windows CI; approved candidate and official pinned Node binary"]
@@ -403,31 +512,104 @@ mod windows {
             let runtime = core.0.ipc.lock().as_ref().unwrap().plugin_runtime.clone();
             let listener = tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
             let port = listener.local_addr().unwrap().port();
+            // Test-only loopback service: real HTTP through the trusted broker;
+            // no new production listener. Never print synthetic credentials.
+            use std::sync::atomic::{AtomicUsize,Ordering};
+            let old_calls=Arc::new(AtomicUsize::new(0));
+            let new_calls=Arc::new(AtomicUsize::new(0));
+            let entered=Arc::new(tokio::sync::Notify::new());
+            let (old_count,new_count,slow)=(old_calls.clone(),new_calls.clone(),entered.clone());
+            let app=axum::Router::new().route("/api/fs/list",axum::routing::post(move |headers:axum::http::HeaderMap,axum::Json(body):axum::Json<Value>| {
+                let (old_count,new_count,slow)=(old_count.clone(),new_count.clone(),slow.clone());
+                async move {
+                    let auth=headers.get("authorization").and_then(|h|h.to_str().ok());
+                    match auth {
+                        Some("synthetic-openlist-only")=>{old_count.fetch_add(1,Ordering::SeqCst);},
+                        Some("synthetic-openlist-replaced") | Some("synthetic-openlist-restored")=>{new_count.fetch_add(1,Ordering::SeqCst);},
+                        _=>return (axum::http::StatusCode::UNAUTHORIZED,axum::Json(json!({"code":401}))),
+                    }
+                    if body.get("path").and_then(Value::as_str)==Some("/fixture/slow") {
+                        slow.notify_one();
+                        tokio::time::sleep(Duration::from_secs(15)).await;
+                    }
+                    (axum::http::StatusCode::OK,axum::Json(json!({"code":200,"data":{"total":1,"content":[{"name":"fixture.bin","size":9,"is_dir":false,"token":"synthetic-openlist-only"}]}})))
+                }
+            }));
+            let server=tokio::spawn(async move {let _=axum::serve(listener,app).await;});
             let account=OpenListAccount(uuid::Uuid::new_v4());
+            let service_id=uuid::Uuid::new_v4();
             // Installation alone cannot grant a launch without a stored account.
-            assert!(runtime.start_installed(root.clone(),core_dir.clone(),account,installed_settings(port)).await.is_err());
+            assert!(runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.is_err());
             assert_eq!(runtime.registry.status("cloud"), PluginStatus::Offline);
             {
                 let mut vault=Vault::open(&core_dir).unwrap();
-                vault.save_openlist(account,&credentials::OpenListAuthorization::new("synthetic-openlist-only".into()).unwrap()).unwrap();
+                vault.save_scoped(account,&installed_policy(port,service_id),&credentials::OpenListAuthorization::new("synthetic-openlist-only".into()).unwrap()).unwrap();
             }
-            runtime.start_installed(root.clone(),core_dir.clone(),account,installed_settings(port)).await.unwrap();
+            assert!(runtime.start_installed(root.clone(),core_dir.clone(),account,uuid::Uuid::new_v4()).await.is_err());
+            runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.unwrap();
             running(&runtime).await;
+            assert!(Vault::open(&core_dir).is_err());
+            assert!(runtime.revoke_openlist(core_dir.clone(),OpenListAccount(uuid::Uuid::new_v4()),service_id).await.is_err());
+            assert!(runtime.revoke_openlist(core_dir.clone(),account,uuid::Uuid::new_v4()).await.is_err());
+            assert_eq!(runtime.registry.status("cloud"),PluginStatus::Running);
+            use crate::plugin::{Operation,Reply,ErrorCode,CallError};
+            let denied=runtime.registry.call("cloud",Operation::List{path:"/other".into()}).await.unwrap().1;
+            assert!(matches!(denied,Reply::Error{code:ErrorCode::Forbidden}));
+            assert_eq!(old_calls.load(Ordering::SeqCst),0);
+            let reply=runtime.registry.call("cloud",Operation::List{path:"/fixture".into()}).await.unwrap().1;
+            let wire=serde_json::to_vec(&reply).unwrap();
+            assert!(!wire.windows(b"synthetic-openlist-only".len()).any(|w|w==b"synthetic-openlist-only"));
+            assert!(matches!(reply,Reply::Listed{files} if files.len()==1 && files[0].filename=="fixture.bin"));
+            assert_eq!(old_calls.load(Ordering::SeqCst),1);
             assert!(installation::rollback(&root).is_err());
             assert!(installation::install(&root,&manifest_path,&payload_path,&node_path).is_err());
             let worker = active.join("cloud/src/sandbox-worker.mjs");
             assert!(std::fs::OpenOptions::new().write(true).open(&worker).is_err());
             assert!(std::fs::rename(&worker,active.join("cloud/src/moved.mjs")).is_err());
             assert!(std::fs::rename(&active,root.join("moved-generation")).is_err());
-            assert!(matches!(runtime.stop().await,Some(End::Reaped { requested:true, .. })));
+            let registry=runtime.registry.clone();
+            let pending=tokio::spawn(async move {registry.call("cloud",Operation::List{path:"/fixture/slow".into()}).await});
+            tokio::time::timeout(Duration::from_secs(10),entered.notified()).await.expect("upstream not entered");
+            runtime.update_openlist(core_dir.clone(),account,installed_policy(port,service_id),
+                OpenListAuthorization::new("synthetic-openlist-replaced".into()).unwrap()).await.unwrap();
+            assert!(matches!(pending.await.unwrap(),Err(CallError::Offline)));
+            assert_eq!(old_calls.load(Ordering::SeqCst),2);
+            assert!(matches!(runtime.registry.call("cloud",Operation::List{path:"/fixture".into()}).await,Err(CallError::Offline)));
+            assert_eq!(runtime.registry.status("cloud"),PluginStatus::Offline);
+            assert!(matches!(runtime.state.lock().await.last_end,Some(End::Reaped { .. })));
             // Corrupt the active generation after release; startup fails;
             // rollback must validate the previous generation independently.
             std::fs::write(&worker,b"tampered").unwrap();
-            assert!(runtime.start_installed(root.clone(),core_dir.clone(),account,installed_settings(port)).await.is_err());
+            assert!(runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.is_err());
             assert_eq!(installation::rollback(&root).unwrap(),a);
-            runtime.start_installed(root.clone(),core_dir.clone(),account,installed_settings(port)).await.unwrap();
+            runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.unwrap();
+            running(&runtime).await;
+            assert!(matches!(runtime.registry.call("cloud",Operation::List{path:"/fixture".into()}).await.unwrap().1,Reply::Listed{..}));
+            assert_eq!(old_calls.load(Ordering::SeqCst),2);
+            assert_eq!(new_calls.load(Ordering::SeqCst),1);
+            runtime.logout_openlist(core_dir.clone(),account,service_id).await.unwrap();
+            assert_eq!(runtime.registry.status("cloud"),PluginStatus::Offline);
+            assert!(runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.is_err());
+            let mut expiring=installed_policy(port,service_id);expiring.ttl_seconds=45;
+            runtime.update_openlist(core_dir.clone(),account,expiring,
+                OpenListAuthorization::new("synthetic-openlist-restored".into()).unwrap()).await.unwrap();
+            runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.unwrap();
+            running(&runtime).await;
+            // Heartbeats cannot keep this installed grant alive past its hard deadline.
+            tokio::time::timeout(Duration::from_secs(80),async {
+                loop {
+                    if runtime.state.lock().await.session.as_ref().is_some_and(|s|s.task.is_finished()){break;}
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }).await.expect("hard-expired session did not close");
+            assert_eq!(runtime.registry.status("cloud"),PluginStatus::Offline);
+            assert!(runtime.stop().await.is_some_and(End::cleanup_confirmed));
+            runtime.update_openlist(core_dir.clone(),account,installed_policy(port,service_id),
+                OpenListAuthorization::new("synthetic-openlist-restored".into()).unwrap()).await.unwrap();
+            runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.unwrap();
             running(&runtime).await;
             core.shutdown_for_restart().await;
+            server.abort();
             assert_eq!(runtime.registry.status("cloud"),PluginStatus::Offline);
             assert!(matches!(runtime.state.lock().await.last_end,Some(End::Reaped { requested:true, .. })));
             assert_eq!(installation::prepare(&root).unwrap().root(),root.join(a).as_path());
@@ -437,6 +619,8 @@ mod windows {
             vault.delete_openlist(account).unwrap();
             println!("PASS: pinned installation, leased files, rollback and installed AppContainer lifecycle");
             println!("PASS: installed lifecycle requires a DPAPI-backed account");
+            println!("PASS: bound account/service, locked vault, update/logout and installed session cleanup");
+            println!("PASS: scoped real HTTP, in-flight revocation, new account snapshot and hard expiry");
         }
 
         #[tokio::test]
@@ -512,6 +696,23 @@ mod tests {
         drop(Grant { registry:registry.clone(),id:"cloud".into(),token:next });
         assert_eq!(registry.status("cloud"),PluginStatus::Offline);
     }
+    #[test]
+    fn absolute_grant_expiry_cannot_be_renewed() {
+        let registry=PluginRegistry::default();
+        let token=registry.authorize_bounded(manifest(),true,Some(Duration::from_secs(10))).unwrap();
+        registry.register(token.wire(),super::super::Registration { plugin_id:"cloud".into(),version:"1".into(),
+            protocol:1,capabilities:vec![Capability::Resolve] }).unwrap();
+        let hard=registry.sessions.lock().get("cloud").unwrap().hard_deadline.unwrap();
+        registry.heartbeat(token.wire(),"cloud").unwrap();
+        assert_eq!(registry.sessions.lock().get("cloud").unwrap().deadline,hard);
+        {let mut all=registry.sessions.lock();let s=all.get_mut("cloud").unwrap();s.deadline=std::time::Instant::now();s.hard_deadline=Some(s.deadline);}
+        assert_eq!(registry.status_grant("cloud",token.wire()),PluginStatus::Offline);
+        assert!(registry.heartbeat(token.wire(),"cloud").is_err());
+        let next=registry.authorize_bounded(manifest(),true,Some(Duration::from_secs(60))).unwrap();
+        assert_eq!(registry.status_grant("cloud",next.wire()),PluginStatus::Starting);
+        registry.revoke_grant("cloud",token.wire());
+        assert_eq!(registry.status_grant("cloud",next.wire()),PluginStatus::Starting);
+    }
     #[tokio::test]
     async fn cancelled_stop_does_not_release_slot() {
         let runtime = Runtime::new(1234,Arc::new(PluginRegistry::default()));
@@ -523,7 +724,7 @@ mod tests {
             let _ = rx.await;
             End::Unconfirmed
         });
-        runtime.state.lock().await.session = Some(Session { cancel, task });
+        runtime.state.lock().await.session = Some(Session { cancel, task, grant:None });
         assert!(tokio::time::timeout(Duration::from_millis(25),runtime.stop()).await.is_err());
         assert!(runtime.state.lock().await.session.is_some());
         tx.send(()).unwrap();
