@@ -27,6 +27,8 @@ struct Session {
 struct State {
     session: Option<Session>,
     last_end: Option<End>,
+    #[cfg(windows)]
+    install_lease: Option<Arc<super::installation::Prepared>>,
 }
 
 pub(crate) struct Runtime {
@@ -54,6 +56,8 @@ impl Runtime {
         state.session = None;
         state.last_end = Some(result);
         if !result.cleanup_confirmed() { self.close(); }
+        #[cfg(windows)]
+        if result.cleanup_confirmed() { state.install_lease = None; }
         Some(result)
     }
 }
@@ -78,6 +82,7 @@ impl Drop for Grant {
 #[cfg(windows)]
 mod windows {
     use super::*;
+    use crate::plugin::installation;
     use serde::Deserialize;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -97,7 +102,7 @@ mod windows {
     /// ONLY CI constructs this input, from setup-node and checked-out sources.
     /// The future installer must establish immutable/trusted host locations;
     /// digest checks here alone do not protect against same-user path races.
-    pub(crate) struct HostInputs {
+    struct HostInputs {
         pub(crate) node: PathBuf,
         pub(crate) node_sha256: String,
         pub(crate) broker: PathBuf,
@@ -143,7 +148,27 @@ mod windows {
         /// 03H). No automatic restart and no ordinary-process worker fallback.
         /// The caller must supply an independently approved Manifest and
         /// host-only OpenList config. Never expose this to the webview.
-        pub(crate) async fn start(&self, inputs: HostInputs, manifest: Manifest, config: Value) -> R<()> {
+        #[cfg(test)]
+        async fn start(&self, inputs: HostInputs, manifest: Manifest, config: Value) -> R<()> {
+            self.start_inner(inputs, manifest, config, None).await
+        }
+
+        /// The installed path cannot accept arbitrary executable paths or
+        /// caller-supplied digests. A verified lease is retained by the runtime
+        /// and its actor until confirmed cleanup (or process shutdown).
+        pub(crate) async fn start_installed(&self, root: PathBuf, config: Value) -> R<()> {
+            let lease = Arc::new(tokio::task::spawn_blocking(move || installation::prepare(&root))
+                .await.map_err(|_| "installation preparation failed")??);
+            let dir = lease.root();
+            let inputs = HostInputs {
+                node: dir.join("host/node.exe"), node_sha256: installation::NODE_SHA.into(),
+                broker: dir.join("host/plugin-broker.mjs"), cloud_root: dir.join("cloud"),
+            };
+            self.start_inner(inputs, lease.manifest(), config, Some(lease)).await
+        }
+
+        async fn start_inner(&self, inputs: HostInputs, manifest: Manifest, config: Value,
+                             lease: Option<Arc<installation::Prepared>>) -> R<()> {
             let mut state = self.state.lock().await;
             if self.closing.is_cancelled() { return Err("runtime closed"); }
             if let Some(old) = state.session.as_mut() {
@@ -152,6 +177,7 @@ mod windows {
                 state.session = None;
                 state.last_end = Some(end);
                 if !end.cleanup_confirmed() { self.close(); return Err("previous cleanup unconfirmed"); }
+                state.install_lease = None;
             }
             if manifest.id != "cloud" || !config.is_object() { return Err("invalid launch input"); }
             // Hash files off the async executor. Keep the admission lock so
@@ -184,11 +210,14 @@ mod windows {
             let cancel = CancellationToken::new();
             let stop = cancel.clone();
             let closing = self.closing.clone();
+            let actor_lease = lease.clone();
             let task = tokio::spawn(async move {
+                let _lease = actor_lease;
                 let end = supervise(child, grant, boot, stop, closing.clone()).await;
                 if !end.cleanup_confirmed() { closing.cancel(); }
                 end
             });
+            state.install_lease = lease;
             state.session = Some(Session { cancel, task });
             Ok(())
         }
@@ -308,6 +337,69 @@ mod windows {
             json!({"port":port,"token":"synthetic-openlist-only","mounts":["/fixture"],"allowed_hosts":["cdn.example.com"],"drives":[],"handoffs":[]})
         }
         #[tokio::test]
+        #[ignore = "Windows CI; approved candidate and official pinned Node binary"]
+        async fn actual_installed_lifecycle() {
+            let d = tempfile::tempdir().unwrap();
+            let root = d.path().join("store");
+            std::fs::create_dir(&root).unwrap();
+            let manifest_path = PathBuf::from(std::env::var_os("PRISM_APPROVED_MANIFEST").expect("approved manifest"));
+            let payload_path = PathBuf::from(std::env::var_os("PRISM_APPROVED_PAYLOAD").expect("approved payload"));
+            let node_path = PathBuf::from(std::env::var_os("PRISM_APPROVED_NODE").expect("approved Node"));
+            let bad = d.path().join("bad");
+            std::fs::write(&bad,b"unapproved").unwrap();
+            assert!(installation::install(&root,&bad,&payload_path,&node_path).is_err());
+            assert!(installation::install(&root,&manifest_path,&bad,&node_path).is_err());
+            assert!(installation::install(&root,&manifest_path,&payload_path,&bad).is_err());
+            assert!(installation::prepare(&root).is_err());
+            let a = installation::install(&root,&manifest_path,&payload_path,&node_path).unwrap();
+            let b = installation::install(&root,&manifest_path,&payload_path,&node_path).unwrap();
+            assert_ne!(a,b);
+            let active = root.join(&b);
+            assert!(installation::install(&root,&bad,&payload_path,&node_path).is_err());
+            assert_eq!(installation::prepare(&root).unwrap().root(),active.as_path());
+            // Simulate a real activation failure (Windows denies replacing
+            // a file whose reader did not share DELETE). Old selection stays.
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                let _pointer = std::fs::OpenOptions::new().read(true).share_mode(1)
+                    .open(root.join("selection.json")).unwrap();
+                assert!(installation::install(&root,&manifest_path,&payload_path,&node_path).is_err());
+            }
+            assert_eq!(installation::prepare(&root).unwrap().root(),active.as_path());
+            // Do not allow unlisted executable dependencies in the host dir.
+            let extra = active.join("host/extra.dll");
+            std::fs::write(&extra,b"not a DLL").unwrap();
+            assert!(installation::prepare(&root).is_err());
+            std::fs::remove_file(extra).unwrap();
+            let core_dir = d.path().join("core");
+            let core = Core::start(CoreOptions { data_dir:core_dir, ipc:true, clipboard:false }).await.unwrap();
+            let runtime = core.0.ipc.lock().as_ref().unwrap().plugin_runtime.clone();
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            runtime.start_installed(root.clone(),config(port)).await.unwrap();
+            running(&runtime).await;
+            assert!(installation::rollback(&root).is_err());
+            assert!(installation::install(&root,&manifest_path,&payload_path,&node_path).is_err());
+            let worker = active.join("cloud/src/sandbox-worker.mjs");
+            assert!(std::fs::OpenOptions::new().write(true).open(&worker).is_err());
+            assert!(std::fs::rename(&worker,active.join("cloud/src/moved.mjs")).is_err());
+            assert!(std::fs::rename(&active,root.join("moved-generation")).is_err());
+            assert!(matches!(runtime.stop().await,Some(End::Reaped { requested:true, .. })));
+            // Corrupt the active generation after release; startup fails;
+            // rollback must validate the previous generation independently.
+            std::fs::write(&worker,b"tampered").unwrap();
+            assert!(runtime.start_installed(root.clone(),config(port)).await.is_err());
+            assert_eq!(installation::rollback(&root).unwrap(),a);
+            runtime.start_installed(root.clone(),config(port)).await.unwrap();
+            running(&runtime).await;
+            core.shutdown_for_restart().await;
+            assert_eq!(runtime.registry.status("cloud"),PluginStatus::Offline);
+            assert!(matches!(runtime.state.lock().await.last_end,Some(End::Reaped { requested:true, .. })));
+            assert_eq!(installation::prepare(&root).unwrap().root(),root.join(a).as_path());
+            println!("PASS: pinned installation, leased files, rollback and installed AppContainer lifecycle");
+        }
+
+        #[tokio::test]
         #[ignore = "Windows CI; pinned cloud sources and explicitly provisioned Node"]
         async fn actual_core_supervised_lifecycle() {
             let d = tempfile::tempdir().unwrap();
@@ -355,8 +447,6 @@ mod windows {
     }
 }
 
-#[cfg(windows)]
-pub(crate) use windows::HostInputs;
 
 #[cfg(test)]
 mod tests {
