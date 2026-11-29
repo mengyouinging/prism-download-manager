@@ -5,6 +5,8 @@ import http from 'node:http';
 import {spawn} from 'node:child_process';
 import {resolve,join} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
+import {isDeepStrictEqual} from 'node:util';
+import {performance} from 'node:perf_hooks';
 
 const here=fileURLToPath(new URL('.',import.meta.url));
 const fail=()=>{throw Error('broker rejected')};
@@ -33,13 +35,13 @@ function httpsUrl(raw,hosts){
 class UpstreamHttpError extends Error {
   constructor(status){super('broker upstream rejected');this.status=status;}
 }
-function localPost(p,route,body,authorization){
+function localPost(p,route,body,authorization,signal){
   if(!port(p)||!authOk(authorization))fail();
   const bytes=Buffer.from(JSON.stringify(body));
   if(bytes.length>64*1024)fail();
   return new Promise((resolve,reject)=>{
     const error=()=>reject(Error('broker upstream rejected'));
-    const q=http.request({host:'127.0.0.1',port:p,path:route,method:'POST',agent:false,
+    const q=http.request({host:'127.0.0.1',port:p,path:route,method:'POST',agent:false,signal,
       headers:{Authorization:authorization,'Content-Type':'application/json','Content-Length':bytes.length}},r=>{
       if(r.statusCode===204){r.resume();resolve(null);return}
       if(r.statusCode!==200){reject(new UpstreamHttpError(r.statusCode));r.destroy();return}
@@ -67,6 +69,43 @@ const cleanHash=h=>{
 const fileName=n=>text(n,255)&&!n.includes('/')&&!n.includes('\\')&&n!=='.'&&n!=='..';
 const fileSize=n=>Number.isSafeInteger(n)&&n>=0;
 
+// The installed route is narrower than the historical CI-only fixture path.
+// Account policy is loaded from DPAPI by the trusted host, never supplied by
+// the worker. A service UUID identifies a host configuration; HTTP loopback
+// cannot authenticate the remote process (production activation stays locked).
+const driveHosts=new Map(Object.entries({baidu:['pan.baidu.com'],ali:['www.alipan.com','www.aliyundrive.com'],
+  quark:['pan.quark.cn'],'123':['www.123pan.com'],mobile:['caiyun.139.com'],tianyi:['cloud.189.cn'],
+  xunlei:['pan.xunlei.com'],uc:['drive.uc.cn']}));
+const ops=['list','resolve','refresh'];
+const strictPath=p=>pathOk(p)&&!/[\p{Cc}%?#:]/u.test(p)&&p.slice(1).split('/').every(x=>!/[ .]$/.test(x));
+function scopePolicy(cfg){
+  const p=cfg.scope;
+  if(!exact(p,['account_id','service_id','port','drive','mounts','operations','allowed_hosts','ttl_seconds'])||
+    !idOk(p.account_id)||!idOk(p.service_id)||[p.account_id,p.service_id].includes('00000000-0000-0000-0000-000000000000')||
+    !port(p.port)||p.port!==cfg.port||!driveHosts.has(p.drive)||
+    !Array.isArray(p.mounts)||p.mounts.length<1||p.mounts.length>32||!p.mounts.every(strictPath)||
+    new Set(p.mounts).size!==p.mounts.length||!isDeepStrictEqual(p.mounts,cfg.mounts)||
+    !Array.isArray(p.operations)||!p.operations.length||!p.operations.every(o=>ops.includes(o))||
+    new Set(p.operations).size!==p.operations.length||p.operations.includes('refresh')&&!p.operations.includes('resolve')||
+    !isDeepStrictEqual(p.allowed_hosts,cfg.allowed_hosts)||!checkedHosts(p.allowed_hosts).every(h=>driveHosts.get(p.drive).includes(h))||
+    !Number.isInteger(p.ttl_seconds)||p.ttl_seconds<1||p.ttl_seconds>90||
+    (cfg.drives??[]).length||(cfg.handoffs??[]).length||
+    !/^[\x20-\x7e]{16,16384}$/.test(cfg.token)||cfg.token.trim()!==cfg.token)fail();
+  // Copy only policy values actually used during a request; no worker can
+  // choose another service/drive/operation using extra fields.
+  return {operations:new Set(p.operations),mounts:[...p.mounts],deadline:performance.now()+p.ttl_seconds*1000};
+}
+function containsSecret(value,secrets){
+  // Known-secret reflection check on all worker-visible and worker-originated
+  // values, including common encodings. Not a general covert-channel detector.
+  if(typeof value==='string'){
+    let decoded=value;try{decoded=decodeURIComponent(value)}catch{}
+    return secrets.some(s=>value.includes(s)||decoded.includes(s));
+  }
+  if(Array.isArray(value))return value.some(v=>containsSecret(v,secrets));
+  if(record(value))return Object.entries(value).some(([k,v])=>containsSecret(k,secrets)||containsSecret(v,secrets));
+  return false;
+}
 export function makeBroker(boot,request=localPost){
   if(!record(boot)||!port(boot.port)||boot.plugin_id!=='cloud'||!text(boot.version,64)||
      typeof boot.token!=='string'||!/^[0-9a-f]{64}$/.test(boot.token))fail();
@@ -75,6 +114,8 @@ export function makeBroker(boot,request=localPost){
      !Array.isArray(cfg.mounts)||cfg.mounts.length>128||!cfg.mounts.every(pathOk)||
      !Array.isArray(cfg.drives??[])||(cfg.drives??[]).length>8||
      !Array.isArray(cfg.handoffs??[])||(cfg.handoffs??[]).length>32)fail();
+  const scoped=Object.hasOwn(cfg,'scope')?scopePolicy(cfg):null;
+  if(scoped&&!exact(cfg,['port','token','mounts','allowed_hosts','scope','drives','handoffs']))fail();
   const hosts=checkedHosts(cfg.allowed_hosts);
   const mounts=[...cfg.mounts];
   // Explicit pick-list. Never spread the config (which contains credentials).
@@ -96,22 +137,49 @@ export function makeBroker(boot,request=localPost){
   const publicBoot={kind:'bootstrap',plugin_id:'cloud',version:boot.version,
     config:{mounts,allowed_hosts:hosts,drives,handoffs}};
   const grant='Bearer '+boot.token,openlistAuth=cfg.token;
-  let registered=false,active=null,revoked=false;
+  const secrets=[boot.token,openlistAuth].flatMap(v=>[v,encodeURIComponent(v),Buffer.from(v).toString('base64'),Buffer.from(v).toString('base64url')]);
+  if(scoped&&(cfg.token===boot.token||cfg.token==='Bearer '+boot.token||containsSecret(publicBoot,secrets)))fail();
+  const controller=new AbortController();
+  let registered=false,active=null,revoked=false,busy=false;
   let totalRequests=0;
-  // Only a real HTTP auth rejection from the existing Prism IPC, after
-  // registration, ends this session. OpenList failures and worker data cannot
-  // trigger this transition. No retry or forwarding after authorization loss.
+  const resolvedPaths=new Map();
+  function revoke(){revoked=true;active=null;resolvedPaths.clear();controller.abort()}
+  function ensureLive(){
+    if(scoped&&(controller.signal.aborted||performance.now()>=scoped.deadline)){revoke();fail()}
+    if(revoked)fail();
+  }
+  function safeOutput(value){if(scoped&&containsSecret(value,secrets))fail();return value}
+  async function checkGrant(){
+    ensureLive();
+    try{
+      if(!active)fail();
+      const r=await prismPost('/v1/plugins/check_job',{plugin_id:'cloud',id:active.id});
+      if(r?.ok!==true)fail();
+      ensureLive();
+    }catch(e){revoke();throw e}
+  }
+  // Strict sessions execute exactly one worker RPC at a time. An aborted
+  // request's response is never delivered after revocation, even if the
+  // upstream completed before the socket was destroyed.
+  async function scopedRequest(p,route,body,auth){
+    ensureLive();
+    try{const r=await request(p,route,body,auth,scoped?controller.signal:undefined);ensureLive();return r}
+    catch(e){ensureLive();throw e}
+  }
+  // Legacy CI path retains 03H auth semantics; strict installed mode also
+  // fails closed on expired jobs and OpenList authorization loss.
   async function prismPost(route,body){
-    try{return await request(boot.port,route,body,grant)}
+    try{return await scopedRequest(boot.port,route,body,grant)}
     catch(e){
       if(registered&&e instanceof UpstreamHttpError&&(e.status===401||e.status===403)){
-        revoked=true;active=null;resolvedPaths.clear();
+        revoke();
       }
       throw e;
     }
   }
   async function call(route,b){
-    if(revoked||++totalRequests>10000||!record(b))fail();
+    ensureLive();
+    if(++totalRequests>10000||!record(b)||(scoped&&containsSecret(b,secrets)))fail();
     if(route==='/v1/plugins/register'){
       if(registered||!exact(b,['plugin_id','version','protocol','capabilities'])||
         b.plugin_id!=='cloud'||b.version!==boot.version||b.protocol!==1||
@@ -136,16 +204,37 @@ export function makeBroker(boot,request=localPost){
       }else if(o.method==='refresh'){
         if(!exact(o,['method','download_id'])||!idOk(o.download_id))fail();
       }else fail();
-      active={id:r.id,operation:o};return active;
+      if(scoped){
+        // Reject unauthorized jobs at the broker before the worker sees the
+        // operation. Complete through the existing trusted session, no new IPC.
+        let p;
+        if(o.method==='list')p=o.path;
+        else if(o.method==='resolve'&&typeof o.url==='string'&&o.url.startsWith('openlist:///')){
+          try{const u=new URL(o.url);if(!u.host&&!u.search&&!u.hash){const raw=decodeURIComponent(o.url.slice('openlist://'.length));if(raw===decodeURIComponent(u.pathname))p=raw}}catch{}
+        }else if(o.method==='refresh')p=resolvedPaths.get(o.download_id)?.path;
+        if(!scoped.operations.has(o.method)||!strictPath(p)||!inMount(p,scoped.mounts)||containsSecret(o,secrets)){
+          await prismPost('/v1/plugins/complete',{plugin_id:'cloud',id:r.id,reply:{kind:'error',code:'forbidden'}});
+          return null;
+        }
+      }
+      active={id:r.id,operation:o};return {id:r.id,operation:o};
     }
     if(route==='/v1/plugins/complete'){
       if(!exact(b,['plugin_id','id','reply'])||b.plugin_id!=='cloud'||!active||b.id!==active.id||!record(b.reply))fail();
-      // Prism's existing scoped registry performs result type/domain checks.
+      // In strict mode, a worker cannot invent a successful URL/list reply.
+      // It must match the trusted broker's projection for the active job.
+      if(scoped){
+        const errorCodes=['unavailable','invalid_input','forbidden','needs_browser','needs_headers','identity_mismatch','not_refreshed','too_many_entries'];
+        const validError=exact(b.reply,['kind','code'])&&b.reply.kind==='error'&&errorCodes.includes(b.reply.code);
+        if(!validError&&(!active.expected||!isDeepStrictEqual(b.reply,active.expected)))fail();
+      }
       const r=await prismPost(route,b);
-      active=null;return r;
+      if(scoped&&b.reply.kind==='resolved'&&active.resolved){resolvedPaths.set(active.resolved.id,active.resolved.record)}
+      active=null;return safeOutput(r);
     }
     if(route!=='/api/fs/list'&&route!=='/api/fs/get')fail();
     if(!active||!inMount(b.path,mounts))fail();
+    if(scoped&&(!strictPath(b.path)||!scoped.operations.has(active.operation.method)||active.requested))fail();
     let payload;
     if(route.endsWith('/list')){
       if(active.operation.method!=='list'||b.path!==active.operation.path||
@@ -159,11 +248,20 @@ export function makeBroker(boot,request=localPost){
         let p;try{p=decodeURIComponent(o.url.slice('openlist://'.length))}catch{fail()}
         if(p!==b.path)fail();
       }else if(o.method==='refresh'){
-        if(!b.refresh||resolvedPaths.get(o.download_id)!==b.path)fail();
+        if(!b.refresh||(scoped?resolvedPaths.get(o.download_id)?.path:resolvedPaths.get(o.download_id))!==b.path)fail();
       }else fail();
       payload={path:b.path,refresh:b.refresh};
     }
-    const r=await request(cfg.port,route,payload,openlistAuth);
+    if(scoped){active.requested=true;await checkGrant()}
+    let r;
+    try{r=await scopedRequest(cfg.port,route,payload,openlistAuth)}catch(e){
+      if(scoped&&e instanceof UpstreamHttpError&&(e.status===401||e.status===403))revoke();
+      throw e;
+    }
+    if(scoped){
+      await checkGrant();
+      if(r?.code===401||r?.code===403){revoke();fail()}
+    }
     if(r?.code!==200||!record(r.data))fail();
     const d=r.data;
     if(route.endsWith('/list')){
@@ -175,13 +273,33 @@ export function makeBroker(boot,request=localPost){
         if(!record(f)||!fileName(f.name)||!fileSize(f.size)||typeof f.is_dir!=='boolean')fail();
         return {name:f.name,size:f.size,is_dir:f.is_dir};
       });
-      return {code:200,data:{total:d.total,content}};
+      const data=safeOutput({code:200,data:{total:d.total,content}});
+      if(scoped&&new Set(content.map(f=>f.name)).size===content.length&&content.every(f=>strictPath(b.path+'/'+f.name))){
+        active.expected={kind:'listed',files:content.map(f=>({path:b.path+'/'+f.name,filename:f.name,size:f.size,is_dir:f.is_dir}))};
+      }
+      return data;
     }
     if(!fileName(d.name)||!fileSize(d.size)||d.is_dir!==false)fail();
     // Do not send arbitrary upstream fields, cookies, error messages or headers.
     const hasHeader=!(d.header===undefined||d.header===null||d.header===''||
       (typeof d.header==='object'&&Object.keys(d.header).length===0));
     const raw_url=httpsUrl(d.raw_url,hosts);
+    if(scoped){
+      // Do not expose a URL that requires additional secret headers.
+      if(hasHeader)fail();
+      const data=safeOutput({code:200,data:{name:d.name,size:d.size,is_dir:false,raw_url,
+        header:hasHeader?'unsupported':'',hashinfo:cleanHash(d.hashinfo),hash_info:cleanHash(d.hash_info)}});
+      const hashes=[data.data.hashinfo?.SHA256,data.data.hash_info?.SHA256].filter(Boolean);
+      const sha=hashes[0]??null;
+      if(d.name===b.path.split('/').at(-1)&&new Set(hashes).size<=1){
+        const o=active.operation,old=o.method==='refresh'?resolvedPaths.get(o.download_id):null;
+        if((o.method==='resolve'&&resolvedPaths.size<128)||(o.method==='refresh'&&old?.sha&&old.sha===sha&&old.size===d.size&&old.name===d.name&&old.url!==raw_url)){
+          active.expected={kind:'resolved',file:{direct_url:raw_url,filename:d.name,size:d.size,expires_at:null}};
+          active.resolved={id:o.method==='resolve'?active.id:o.download_id,record:{path:b.path,sha,size:d.size,name:d.name,url:raw_url}};
+        }
+      }
+      return data;
+    }
     if(!hasHeader&&active.operation.method==='resolve'){
       if(resolvedPaths.size>=128)fail();
       resolvedPaths.set(active.id,b.path);
@@ -189,8 +307,12 @@ export function makeBroker(boot,request=localPost){
     return {code:200,data:{name:d.name,size:d.size,is_dir:false,raw_url,
       header:hasHeader?'unsupported':'',hashinfo:cleanHash(d.hashinfo),hash_info:cleanHash(d.hash_info)}};
   }
-  const resolvedPaths=new Map();
-  return {publicBoot,call,get revoked(){return revoked}};
+  async function guardedCall(route,body){
+    if(!scoped)return call(route,body);
+    if(busy)fail();busy=true;
+    try{return safeOutput(await call(route,body))}finally{busy=false}
+  }
+  return {publicBoot,call:guardedCall,cancel(){if(scoped)revoke()},get revoked(){return revoked}};
 }
 
 export function launchSandbox({node=process.execPath,entry,adapter='',seconds=90,runtimeProbe=false,captureDiagnostics=false,stopOnInputEof=false}){
@@ -252,7 +374,7 @@ export async function runBrokerSession(child,broker,log=stageLog,signal){
     if(!child.stdin.destroyed)child.stdin.end();
   }
   let protocolFailed=false;
-  const onAbort=()=>closeInput('host_input_closed');
+  const onAbort=()=>{broker.cancel?.();closeInput('host_input_closed')};
   try{
     if(signal){
       if(signal.aborted)onAbort();
@@ -298,7 +420,7 @@ export async function runBrokerSession(child,broker,log=stageLog,signal){
 export function supervisedBootstrap(stream,controller){
   return new Promise((resolve,reject)=>{
     let pending=Buffer.alloc(0),ready=false;
-    const invalid=()=>{controller.abort();if(!ready)reject(Error('invalid supervised bootstrap'))};
+    const invalid=()=>{pending.fill(0);pending=Buffer.alloc(0);controller.abort();if(!ready)reject(Error('invalid supervised bootstrap'))};
     stream.on('data',c=>{
       if(controller.signal.aborted)return;
       if(ready){if(c.length)invalid();return}
@@ -310,7 +432,7 @@ export function supervisedBootstrap(stream,controller){
       if(i!==pending.length-1){invalid();return}
       let boot;
       try{boot=JSON.parse(pending.subarray(0,i).toString('utf8'))}catch{invalid();return}
-      pending=Buffer.alloc(0);ready=true;resolve(boot);
+      pending.fill(0);pending=Buffer.alloc(0);ready=true;resolve(boot);
     });
     stream.on('error',invalid);
     stream.on('end',()=>{controller.abort();if(!ready)reject(Error('missing supervised bootstrap'))});
@@ -347,9 +469,9 @@ async function readNativeClosure(stream){
 }
 async function main(){
   const mode=process.argv[2];
-  if(process.argv.length!==4||!['--integration-test','--supervised-session'].includes(mode)||process.platform!=='win32')fail();
+  if(process.argv.length!==4||!['--integration-test','--supervised-session','--scoped-session'].includes(mode)||process.platform!=='win32')fail();
   const root=resolve(process.argv[3]);
-  const supervised=mode==='--supervised-session';
+  const supervised=mode!=='--integration-test';
   const controller=new AbortController();
   let boot;
   try{
@@ -362,6 +484,7 @@ async function main(){
       for await(const c of process.stdin){n+=c.length;if(n>65536)fail();chunks.push(c)}
       boot=JSON.parse(Buffer.concat(chunks).toString('utf8'));
     }
+    if((mode==='--scoped-session')!==Object.hasOwn(boot?.config??{},'scope'))fail();
     const broker=makeBroker(boot);
     stageLog('bootstrap_received');
     const child=launchSandbox({entry:join(root,'src','sandbox-worker.mjs'),

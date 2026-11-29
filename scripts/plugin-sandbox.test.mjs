@@ -678,3 +678,180 @@ test('04b cleanup report requires native guard, signaled process, drain and Prof
   assert.equal(report(forced).nativeCleanup,false);
   assert.deepEqual(report([...forced,'[sandbox] worker_shutdown_forced=true']),{nativeCleanup:true,forced:true});
 });
+
+// 04B-03B: strict installed-session policy. Legacy 03D/03H fixture paths
+// above are deliberately preserved; all tests below exercise the new scope.
+const scopedSecret='synthetic-03b-account-auth-unique';
+const accountId='1c01ae31-57ab-4320-8ca4-5ab90e4cf613';
+const serviceId='280d55d1-2a5d-47a4-8a39-98c010fc1bb3';
+function scopedBoot(ipc=1234,service=5244,changes={}){
+  const scope={account_id:accountId,service_id:serviceId,port:service,drive:'baidu',mounts:['/fixture'],
+    operations:['list','resolve','refresh'],allowed_hosts:['pan.baidu.com'],ttl_seconds:90,...changes};
+  return {...boot,port:ipc,config:{port:service,token:scopedSecret,mounts:scope.mounts,allowed_hosts:scope.allowed_hosts,scope}};
+}
+const pollBody={plugin_id:'cloud'};
+const listBody={path:'/fixture',page:1,per_page:40,refresh:false};
+const getBody={path:'/fixture/file.bin',refresh:false};
+const assertNoSecret=value=>{
+  const wire=JSON.stringify(value)??'';
+  for(const s of [scopedSecret,boot.token,accountId,serviceId,Buffer.from(scopedSecret).toString('base64')])
+    assert.ok(!wire.includes(s),'credential or private identity leaked');
+};
+
+test('03B strict scope refuses mismatched endpoint, drive, identity, mount and operations',async()=>{
+  for(const changes of [{port:9999},{drive:'ali'},{service_id:'bad'},{account_id:'00000000-0000-0000-0000-000000000000'},
+    {mounts:['/fixture/%2e%2e']},{mounts:['/fixture/../private']},{mounts:['/fixture.']},
+    {operations:['write']},{operations:['refresh']},{ttl_seconds:0},{allowed_hosts:['pan.quark.cn']},
+    {operations:['list','list']}]) assert.throws(()=>makeBroker(scopedBoot(1234,5244,changes)),/broker rejected/);
+  const changed=scopedBoot();changed.config.mounts=['/other'];assert.throws(()=>makeBroker(changed));
+  const calls=[];
+  let job={id,operation:{method:'resolve',url:'openlist:///fixture/file.bin'}};
+  const broker=makeBroker(scopedBoot(1234,5244,{operations:['list']}),async(p,route,b,auth)=>{
+    calls.push({p,route,b,auth});
+    if(route.endsWith('/register')||route.endsWith('/heartbeat')||route.endsWith('/check_job'))return {ok:true};
+    if(route.endsWith('/poll'))return job;
+    if(route.endsWith('/complete'))return null;
+    if(route.endsWith('/list'))return {code:200,data:{total:1,content:[{name:'file.bin',size:9,is_dir:false,secret:scopedSecret}]}};
+    throw Error('unexpected');
+  });
+  assertNoSecret(broker.publicBoot);
+  await broker.call('/v1/plugins/register',registerBody);
+  assert.equal(await broker.call('/v1/plugins/poll',pollBody),null);
+  assert.deepEqual(calls.at(-1).b.reply,{kind:'error',code:'forbidden'});
+  job={id,operation:{method:'list',path:'/fixture-other'}};
+  assert.equal(await broker.call('/v1/plugins/poll',pollBody),null);
+  job={id,operation:{method:'list',path:'/fixture/%2fprivate'}};
+  assert.equal(await broker.call('/v1/plugins/poll',pollBody),null);
+  job={id,operation:{method:'list',path:'/fixture'}};
+  await broker.call('/v1/plugins/poll',pollBody);
+  await assert.rejects(broker.call('/v1/plugins/check_job',{plugin_id:'cloud',id}));
+  await assert.rejects(broker.call('/api/fs/list',{...listBody,drive:'quark'}));
+  await assert.rejects(broker.call('/api/fs/list',{...listBody,path:'/other'}));
+  await assert.rejects(broker.call('/api/fs/get',getBody));
+  const result=await broker.call('/api/fs/list',listBody);assertNoSecret(result);
+  await assert.rejects(broker.call('/api/fs/list',listBody));
+  await assert.rejects(broker.call('/v1/plugins/complete',{plugin_id:'cloud',id,reply:{kind:'listed',files:[]}}));
+  await broker.call('/v1/plugins/complete',{plugin_id:'cloud',id,reply:{kind:'listed',files:[{path:'/fixture/file.bin',filename:'file.bin',size:9,is_dir:false}]}});
+  assert.equal(calls.filter(c=>c.p===5244).length,1);
+  assert.ok(calls.filter(c=>c.p===5244).every(c=>c.auth===scopedSecret));
+  assert.ok(calls.filter(c=>c.p===1234).every(c=>c.auth==='Bearer '+boot.token));
+});
+
+test('03B resolve/refresh require trusted result, approved host and same file identity',async()=>{
+  const next='a2025101-23ab-412e-884e-15741ba1e754';
+  let job={id,operation:{method:'resolve',url:'openlist:///fixture/file.bin'}};
+  let direct='https://pan.baidu.com/file?v=1',hash='c'.repeat(64),size=9,header='';
+  const broker=makeBroker(scopedBoot(),async(p,route)=>{
+    if(route.endsWith('/register')||route.endsWith('/heartbeat')||route.endsWith('/check_job'))return {ok:true};
+    if(route.endsWith('/poll'))return job;
+    if(route.endsWith('/complete'))return null;
+    return {code:200,data:{name:'file.bin',size,is_dir:false,raw_url:direct,header,hashinfo:{SHA256:hash},token:scopedSecret}};
+  });
+  const done=(jobId,url,n=9)=>broker.call('/v1/plugins/complete',{plugin_id:'cloud',id:jobId,reply:{kind:'resolved',file:{direct_url:url,filename:'file.bin',size:n,expires_at:null}}});
+  await broker.call('/v1/plugins/register',registerBody);
+  await broker.call('/v1/plugins/poll',pollBody);
+  assertNoSecret(await broker.call('/api/fs/get',getBody));
+  await assert.rejects(done(id,'https://pan.baidu.com/invented'));
+  await done(id,direct);
+  job={id:next,operation:{method:'refresh',download_id:id}};
+  direct='https://pan.baidu.com/file?v=2';
+  await broker.call('/v1/plugins/poll',pollBody);
+  assertNoSecret(await broker.call('/api/fs/get',{...getBody,refresh:true}));
+  await done(next,direct);
+  job={id,operation:{method:'refresh',download_id:id}};hash='d'.repeat(64);direct='https://pan.baidu.com/file?v=3';
+  await broker.call('/v1/plugins/poll',pollBody);
+  await broker.call('/api/fs/get',{...getBody,refresh:true});
+  await assert.rejects(done(id,direct));
+  await broker.call('/v1/plugins/complete',{plugin_id:'cloud',id,reply:{kind:'error',code:'identity_mismatch'}});
+  // A foreign drive URL and secret-bearing URL are never returned.
+  for(const bad of ['https://pan.quark.cn/file','https://pan.baidu.com/file?echo='+encodeURIComponent(scopedSecret),
+    'https://pan.baidu.com/file?echo='+Buffer.from(scopedSecret).toString('base64')]){
+    job={id:next,operation:{method:'resolve',url:'openlist:///fixture/file.bin'}};direct=bad;
+    await broker.call('/v1/plugins/poll',pollBody);await assert.rejects(broker.call('/api/fs/get',getBody));
+    await broker.call('/v1/plugins/complete',{plugin_id:'cloud',id:next,reply:{kind:'error',code:'unavailable'}});
+  }
+  direct='https://pan.baidu.com/file';header='Authorization: '+scopedSecret;
+  await broker.call('/v1/plugins/poll',pollBody);await assert.rejects(broker.call('/api/fs/get',getBody));
+});
+
+test('03B real HTTP rejects redirects and postflight revoked grant; no leaked response',async t=>{
+  let heartbeat=0,upstreamStatus=302;
+  const ipc=await httpFixture(t,route=>{
+    if(route.endsWith('/register'))return [200,{ok:true}];
+    if(route.endsWith('/poll'))return [200,{id,operation:{method:'list',path:'/fixture'}}];
+    if(route.endsWith('/check_job'))return ++heartbeat===3?[401]:[200,{ok:true}];
+    return [204];
+  });
+  const upstream=await httpFixture(t,()=>upstreamStatus===302?[302]:[200,{code:200,data:{total:0,content:[]},token:scopedSecret}]);
+  const b=makeBroker(scopedBoot(ipc.port,upstream.port));
+  await b.call('/v1/plugins/register',registerBody);await b.call('/v1/plugins/poll',pollBody);
+  await assert.rejects(b.call('/api/fs/list',listBody));assert.equal(b.revoked,false);
+  await b.call('/v1/plugins/complete',{plugin_id:'cloud',id,reply:{kind:'error',code:'unavailable'}});
+  upstreamStatus=200;await b.call('/v1/plugins/poll',pollBody);
+  await assert.rejects(b.call('/api/fs/list',listBody));assert.equal(b.revoked,true);
+  const count=upstream.calls.length;await assert.rejects(b.call('/api/fs/list',listBody));assert.equal(upstream.calls.length,count);
+});
+
+test('03B in-flight actual HTTP cancellation, concurrency and known-secret redaction', {timeout:10000},async t=>{
+  const ipc=await httpFixture(t,route=>route.endsWith('/poll')?[200,{id,operation:{method:'list',path:'/fixture'}}]:[200,{ok:true}]);
+  let entered,closed;const seen=new Promise(r=>entered=r),aborted=new Promise(r=>closed=r);
+  let total=0;
+  const service=http.createServer((req,res)=>{
+    req.resume();req.on('end',()=>{
+      total++;entered();res.on('close',closed);
+      // No response until client cancels; cannot be mistaken for success.
+    });
+  });
+  await new Promise((res,rej)=>{service.once('error',rej);service.listen(0,'127.0.0.1',res)});
+  t.after(()=>new Promise(r=>{service.close(r);service.closeAllConnections?.()}));
+  const b=makeBroker(scopedBoot(ipc.port,service.address().port));
+  const controller=new AbortController(),events=[],frames=[];
+  const childProgram=`import {createInterface} from 'node:readline';
+    const rl=createInterface({input:process.stdin});let n=0;const send=x=>process.stdout.write(JSON.stringify(x)+'\\n');
+    rl.on('line',line=>{let m=JSON.parse(line);n++;if(n===1)send(${JSON.stringify(requestFrame('/v1/plugins/register',registerBody))});
+      else if(n===2&&m.ok)send(${JSON.stringify(requestFrame('/v1/plugins/poll',pollBody))});
+      else if(n===3&&m.ok)send(${JSON.stringify(requestFrame('/api/fs/list',listBody))});else process.exitCode=7});
+    rl.on('close',()=>{process.exitCode=n===3?1:7});`;
+  const child=spawn(process.execPath,['--input-type=module','--eval',childProgram],{stdio:['pipe','pipe','pipe']});
+  t.after(()=>{if(child.exitCode===null&&child.signalCode===null)child.kill()});
+  child.stderr.on('data',c=>frames.push(String(c)));
+  const result=runBrokerSession(child,b,(phase,fields)=>events.push({phase,fields}),controller.signal);
+  await seen;await assert.rejects(b.call('/api/fs/list',listBody));controller.abort();
+  await aborted;const end=await result;
+  assert.equal(end.code,1);assert.equal(end.reason,'host_input_closed');assert.equal(end.revoked,true);
+  assert.equal(total,1);assertNoSecret(events);assertNoSecret(frames);
+  await assert.rejects(b.call('/v1/plugins/poll',pollBody));
+});
+
+test('03B absolute expiry cannot be extended by heartbeat',async()=>{
+  let calls=0;
+  const b=makeBroker(scopedBoot(1234,5244,{ttl_seconds:1}),async()=>{calls++;return {ok:true}});
+  await b.call('/v1/plugins/register',registerBody);await b.call('/v1/plugins/heartbeat',pollBody);
+  await new Promise(r=>setTimeout(r,1100));
+  const before=calls;await assert.rejects(b.call('/v1/plugins/heartbeat',pollBody));
+  assert.equal(b.revoked,true);assert.equal(calls,before);
+});
+
+
+test('03B stale job check rejects before reaching the service',async t=>{
+  const ipc=await httpFixture(t,route=>route.endsWith('/poll')?[200,{id,operation:{method:'list',path:'/fixture'}}]:
+    route.endsWith('/check_job')?[404]:[200,{ok:true}]);
+  const upstream=await httpFixture(t,()=>[500]);
+  const b=makeBroker(scopedBoot(ipc.port,upstream.port));
+  await b.call('/v1/plugins/register',registerBody);await b.call('/v1/plugins/poll',pollBody);
+  await assert.rejects(b.call('/api/fs/list',listBody));assert.equal(b.revoked,true);assert.equal(upstream.calls.length,0);
+});
+
+test('03B strict upstream auth denial and reflected list secrets fail closed',async t=>{
+  let status=200,body={code:200,data:{total:1,content:[{name:scopedSecret,size:9,is_dir:false}]}};
+  const ipc=await httpFixture(t,route=>route.endsWith('/poll')?[200,{id,operation:{method:'list',path:'/fixture'}}]:[200,{ok:true}]);
+  const upstream=await httpFixture(t,()=>[status,body]);
+  const b=makeBroker(scopedBoot(ipc.port,upstream.port));
+  await b.call('/v1/plugins/register',registerBody);await b.call('/v1/plugins/poll',pollBody);
+  await assert.rejects(b.call('/api/fs/list',listBody));
+  assert.equal(b.revoked,false);
+  await b.call('/v1/plugins/complete',{plugin_id:'cloud',id,reply:{kind:'error',code:'unavailable'}});
+  await b.call('/v1/plugins/poll',pollBody);status=403;body={code:403,secret:scopedSecret};
+  await assert.rejects(b.call('/api/fs/list',listBody));assert.equal(b.revoked,true);
+  const before=upstream.calls.length;await assert.rejects(b.call('/v1/plugins/poll',pollBody));assert.equal(upstream.calls.length,before);
+});
