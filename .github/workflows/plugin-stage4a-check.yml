@@ -13,6 +13,10 @@ on:
       - 'crates/prism-core/src/plugin/catalog.rs'
       - 'crates/prism-core/src/plugin/idm.rs'
       - 'crates/prism-core/src/plugin.rs'
+      - 'crates/prism-core/src/plugin/runtime.rs'
+      - 'crates/prism-core/src/plugin/dispatch.rs'
+      - 'crates/prism-core/src/ipc.rs'
+      - 'crates/prism-core/src/manager/mod.rs'
       - 'scripts/apply-plugin-stage4a.mjs'
   workflow_dispatch:
 permissions:
