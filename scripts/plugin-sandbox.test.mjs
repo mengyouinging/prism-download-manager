@@ -462,6 +462,7 @@ test('Windows actual AppContainer denies fixture file, ambient secret, direct so
   assert.equal(report.failed.length,0,`Isolation checks failed: ${report.failed.join(', ')}`);
   assert.equal(report.summary.ok,true,'Fixture reported failed isolation');
   assert.equal(report.status.code,0,'Fixture or launcher exited nonzero');
+  if(actual)console.log('PASS: actual private IPC seven-check isolation and native policy verified');
 });
 
 
@@ -1030,17 +1031,59 @@ test('03B02 authenticated in-flight cancellation discards late result',{timeout:
   assert.equal(ipc.calls.filter(r=>r.endsWith('/complete')).length,0);
 });
 
+// The fixture protocol is one bounded JSON line containing public metadata.
+// EOF and malformed readiness are failures, never a reason to bypass TLS.
+function parseTlsReady(frame){
+  if(frame.done||typeof frame.value!=='string')throw Error('TLS fixture exited before readiness frame');
+  if(Buffer.byteLength(frame.value)>16384)throw Error('TLS fixture readiness frame too large');
+  let meta;
+  try{meta=JSON.parse(frame.value)}catch{throw Error('TLS fixture readiness frame is not valid JSON')}
+  if(!meta||typeof meta!=='object'||Array.isArray(meta)||
+    Object.keys(meta).sort().join(',')!=='ca_pem,leaf_sha256,port'||
+    !Number.isInteger(meta.port)||meta.port<1||meta.port>65535||
+    typeof meta.ca_pem!=='string'||!meta.ca_pem.length||meta.ca_pem.length>8192||
+    typeof meta.leaf_sha256!=='string'||!/^[0-9a-f]{64}$/.test(meta.leaf_sha256))
+    throw Error('TLS fixture readiness metadata rejected');
+  return meta;
+}
+function fixtureExit(child){
+  let spawnError=false;
+  return new Promise(ok=>{
+    child.once('error',()=>{spawnError=true});
+    child.once('close',(code,signal)=>ok({code,signal,spawnError}));
+  });
+}
+async function readTlsReady(lines,exited){
+  const frame=await lines[Symbol.asyncIterator]().next();
+  if(frame.done){
+    const end=await exited;
+    throw Error(`TLS fixture exited before readiness frame (code=${end.code}, signal=${end.signal}, spawnError=${end.spawnError})`);
+  }
+  return parseTlsReady(frame);
+}
+
 test('03B02 actual TLS fixture proxy preserves original HTTP contract and stops on EOF',{timeout:15000},async t=>{
+  // Regression for early process exit and malformed/oversized handshake.
+  const empty=spawn(process.execPath,['--eval','process.exit(1)'],{stdio:['ignore','pipe','ignore']});
+  const emptyExit=fixtureExit(empty);
+  t.after(()=>{if(empty.exitCode===null&&empty.signalCode===null)empty.kill()});
+  const emptyLines=createInterface({input:empty.stdout});
+  await assert.rejects(readTlsReady(emptyLines,emptyExit),/TLS fixture exited before readiness frame \(code=1/);
+  emptyLines.close();
+  for(const value of ['undefined','{}','{"port":0,"ca_pem":"x","leaf_sha256":"a"}','x'.repeat(16385)]){
+    assert.throws(()=>parseTlsReady({done:false,value}),/TLS fixture readiness/);
+  }
+
   // Mirrors the test-only front end launched by the Rust Windows test.
   const backend=await httpFixture(t,()=>[200,{code:200,data:{total:1,content:[{name:'file.bin',size:9,is_dir:false}]}}]);
   const fixture=spawn(process.execPath,[fileURLToPath(new URL('./plugin-sandbox-stage04b03b02-tls-fixture.mjs',import.meta.url)),String(backend.port)],
-    {stdio:['pipe','pipe','ignore']});
+    {stdio:['pipe','pipe','inherit']});
   t.after(()=>{if(fixture.exitCode===null&&fixture.signalCode===null)fixture.kill()});
-  const exited=new Promise(ok=>fixture.once('close',ok));
+  fixture.stdin.on('error',()=>{}); // exit status remains mandatory
+  const exited=fixtureExit(fixture);
   const lines=createInterface({input:fixture.stdout});
-  const iterator=lines[Symbol.asyncIterator]();
-  const {value}=await iterator.next();
-  const meta=JSON.parse(value);
+  t.after(()=>lines.close());
+  const meta=await readTlsReady(lines,exited);
   const ipc=await ipc03B02(t,()=>({id,operation:{method:'list',path:'/fixture'}}));
   const broker=authenticatedBroker(authenticatedBoot(ipc.port,meta.port,{ca_pem:meta.ca_pem,leaf_sha256:meta.leaf_sha256}));
   await broker.call('/v1/plugins/register',registerBody);
@@ -1048,7 +1091,7 @@ test('03B02 actual TLS fixture proxy preserves original HTTP contract and stops 
   assert.equal((await broker.call('/api/fs/list',listBody)).data.content[0].name,'file.bin');
   assert.deepEqual(backend.calls,['/api/fs/list']);
   fixture.stdin.end();
-  assert.equal(await exited,0);
+  assert.deepEqual(await exited,{code:0,signal:null,spawnError:false});
   lines.close();
 });
 

@@ -1,45 +1,80 @@
 // TEST-ONLY synthetic certificates and ephemeral keys. No private key is
-// committed, and no installation package uses this module. A subprocess is
+// committed or written to disk, and no installation package uses this module. A subprocess is
 // used only by the Windows integration test. Never provision this test CA.
 import https from 'node:https';
 import http from 'node:http';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {spawnSync} from 'node:child_process';
-import {mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
-import {X509Certificate,createHash} from 'node:crypto';
+import {X509Certificate,createHash,generateKeyPairSync,sign} from 'node:crypto';
 
+// Test-only, fixed-shape X.509 v3 DER encoder. No arbitrary certificate input,
+// private keys on disk, external executable, or production provisioning use.
+// Node's actual TLS engine still verifies the CA chain, dates, SAN and pin.
+const octets=(...parts)=>Buffer.concat(parts.map(p=>Buffer.from(p)));
+function der(tag,...parts){
+  const bytes=octets(...parts);
+  if(bytes.length>65535)throw Error('synthetic certificate too large');
+  const length=bytes.length<128?[bytes.length]:bytes.length<256?[0x81,bytes.length]:
+    [0x82,bytes.length>>>8,bytes.length&255];
+  return octets([tag,...length],bytes);
+}
+const seq=(...p)=>der(0x30,...p);
+const oid=hex=>der(0x06,Buffer.from(hex,'hex'));
+function integer(n){
+  if(!Number.isInteger(n)||n<0||n>32767)throw Error('invalid synthetic serial');
+  return der(0x02,n<128?[n]:n<256?[0,n]:[n>>>8,n&255]);
+}
+const bitString=(value,unused=0)=>der(0x03,[unused],value);
+const algorithm=()=>seq(oid('2a8648ce3d040302')); // ecdsa-with-SHA256
+const distinguishedName=cn=>seq(der(0x31,seq(oid('550403'),der(0x0c,Buffer.from(cn,'utf8')))));
+function certTime(date){
+  const iso=date.toISOString().replace(/[-:]/g,'').replace('T','').slice(0,14);
+  const year=date.getUTCFullYear();
+  return der(year>=1950&&year<2050?0x17:0x18,Buffer.from((year>=1950&&year<2050?iso.slice(2):iso)+'Z','ascii'));
+}
+const extension=(id,value,critical=false)=>seq(oid(id),...(critical?[der(0x01,[0xff])]:[]),der(0x04,value));
+function issueCertificate({serial,subject,issuer,key,signer,validity,ca=false,san}){
+  const extensions=[
+    extension('551d13',ca?seq(der(0x01,[0xff]),integer(0)):seq(),true),
+    extension('551d0f',ca?bitString([0x06],1):bitString([0x80],7),true),
+    ...(!ca?[
+      extension('551d25',seq(oid('2b06010505070301'))), // serverAuth
+      extension('551d11',seq(san==='ip'?der(0x87,[127,0,0,1]):der(0x82,Buffer.from('wrong.invalid','ascii')))),
+    ]:[]),
+  ];
+  const tbs=seq(der(0xa0,integer(2)),integer(serial),algorithm(),
+    issuer,validity,subject,key.publicKey.export({type:'spki',format:'der'}),
+    der(0xa3,seq(...extensions)));
+  const raw=seq(tbs,algorithm(),bitString(sign('sha256',tbs,signer)));
+  const certificate=new X509Certificate(raw);
+  return {certificate,cert:certificate.toString(),sha256:createHash('sha256').update(raw).digest('hex')};
+}
 let cached;
 function makeTestCertificates(){
-  const dir=mkdtempSync(join(tmpdir(),'prism-ci-tls-'));
-  const run=(...args)=>{
-    const r=spawnSync('openssl',args,{cwd:dir,stdio:['ignore','pipe','pipe'],windowsHide:true,timeout:15000});
-    if(r.error||r.status!==0)throw Error('test-only OpenSSL certificate generation failed');
-  };
-  const read=n=>readFileSync(join(dir,n),'utf8');
-  try{
-    // Fast ephemeral P-256 keys; the CA key never leaves the temp directory.
-    run('req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1','-nodes',
-      '-keyout','ca.key','-out','ca.pem','-sha256','-days','2','-subj','/CN=Prism CI only CA',
-      '-addext','basicConstraints=critical,CA:TRUE,pathlen:0','-addext','keyUsage=critical,keyCertSign,cRLSign');
-    const out={ca:read('ca.pem')};
-    for(const [name,san,serial] of [['good','IP:127.0.0.1','1001'],
-      ['rogue','IP:127.0.0.1','1002'],['wrongname','DNS:wrong.invalid','1003']]){
-      run('req','-new','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1','-nodes',
-        '-keyout',name+'.key','-out',name+'.csr','-subj','/CN=Prism CI '+name);
-      writeFileSync(join(dir,name+'.ext'),'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName='+san+'\n');
-      run('x509','-req','-in',name+'.csr','-CA','ca.pem','-CAkey','ca.key','-set_serial',serial,
-        '-out',name+'.pem','-days','2','-sha256','-extfile',name+'.ext');
-      const cert=read(name+'.pem');
-      out[name]={cert,key:read(name+'.key'),sha256:createHash('sha256').update(new X509Certificate(cert).raw).digest('hex')};
-    }
-    return out;
-  }finally{rmSync(dir,{recursive:true,force:true})}
+  const pair=()=>generateKeyPairSync('ec',{namedCurve:'prime256v1'});
+  const caKey=pair();
+  const caName=distinguishedName('Prism CI only CA');
+  const now=Date.now();
+  const validity=seq(certTime(new Date(now-5*60*1000)),certTime(new Date(now+2*24*60*60*1000)));
+  const ca=issueCertificate({serial:1000,subject:caName,issuer:caName,key:caKey,signer:caKey.privateKey,validity,ca:true});
+  if(!ca.certificate.ca||!ca.certificate.verify(caKey.publicKey))throw Error('synthetic CA verification failed');
+  const out={ca:ca.cert};
+  for(const [name,san,serial] of [['good','ip',1001],['rogue','ip',1002],['wrongname','dns',1003]]){
+    const key=pair();
+    const leaf=issueCertificate({serial,subject:distinguishedName('Prism CI '+name),issuer:caName,
+      key,signer:caKey.privateKey,validity,san});
+    if(leaf.certificate.ca||!leaf.certificate.verify(caKey.publicKey)||
+      !leaf.certificate.checkPrivateKey(key.privateKey)||
+      (san==='ip'?leaf.certificate.checkIP('127.0.0.1')!=='127.0.0.1':
+        leaf.certificate.checkIP('127.0.0.1')!==undefined||leaf.certificate.checkHost('wrong.invalid')!=='wrong.invalid'))
+      throw Error('synthetic leaf verification failed');
+    out[name]={cert:leaf.cert,key:key.privateKey.export({type:'pkcs8',format:'pem'}),sha256:leaf.sha256};
+  }
+  if(new Set(['good','rogue','wrongname'].map(name=>out[name].sha256)).size!==3)throw Error('synthetic leaf collision');
+  return out;
 }
 const get=()=>cached??=makeTestCertificates();
-// Lazy: old fixture-only filters do not require OpenSSL at all.
+// Lazy: unrelated tests do not generate certificates.
 export const tlsFixture={
   get ca(){return get().ca},get good(){return get().good},
   get rogue(){return get().rogue},get wrongname(){return get().wrongname},
