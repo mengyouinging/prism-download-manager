@@ -20,6 +20,7 @@ impl End {
 }
 
 struct Session {
+    generation: uuid::Uuid,
     cancel: CancellationToken,
     task: JoinHandle<End>,
     grant: Option<(String, SessionToken)>,
@@ -40,13 +41,13 @@ pub(crate) struct Runtime {
     closing: CancellationToken,
     state: Mutex<State>,
     #[cfg(windows)]
-    account_gate: Mutex<()>,
+    account_gate: Arc<Mutex<()>>,
 }
 
 impl Runtime {
     pub(crate) fn new(port: u16, registry: Arc<PluginRegistry>) -> Self {
         Self { port, registry, closing: CancellationToken::new(), state: Mutex::new(State::default()),
-            #[cfg(windows)] account_gate: Mutex::new(()) }
+            #[cfg(windows)] account_gate: Arc::new(Mutex::new(())) }
     }
 
     /// Permanently disable new sessions. Safe to call from synchronous Drop.
@@ -114,6 +115,16 @@ mod windows {
     const REAP_DEADLINE: Duration = Duration::from_secs(5);
     type R<T> = Result<T, &'static str>;
 
+    async fn account_mutation<T: Send + 'static>(
+        gate: tokio::sync::OwnedMutexGuard<()>,
+        operation: impl FnOnce() -> R<T> + Send + 'static,
+    ) -> R<T> {
+        tokio::task::spawn_blocking(move || {
+            let _gate=gate;
+            operation()
+        }).await.map_err(|_| "account mutation failed")?
+    }
+
     // Retain the verified exclusive DPAPI store lock across execution and
     // native cleanup. Direct Vault writes (including another Core instance)
     // cannot replace a live account snapshot. Only the runtime mutation path
@@ -123,8 +134,7 @@ mod windows {
         root: PathBuf,
         account: OpenListAccount,
         service_id: uuid::Uuid,
-        port: u16,
-        drive: credentials::Drive,
+        policy: AccountPolicy,
     }
 
     /// Explicit host-provisioned paths and a runtime digest. In this batch
@@ -181,14 +191,14 @@ mod windows {
         async fn start(&self, inputs: HostInputs, manifest: Manifest, config: Value) -> R<()> {
             let _gate = self.account_gate.lock().await;
             if !config.is_object() { return Err("invalid launch input"); }
-            self.start_inner(inputs, manifest, config, None, None, None).await
+            self.start_inner(inputs, manifest, config, None, None, None).await.map(|_| ())
         }
 
         /// The installed path cannot accept arbitrary executable paths or
         /// caller-supplied digests. A verified lease is retained by the runtime
         /// and its actor until confirmed cleanup (or process shutdown).
         pub(crate) async fn start_installed(&self, root: PathBuf, data_root: PathBuf,
-                                            account: OpenListAccount, service_id: uuid::Uuid) -> R<()> {
+                                            account: OpenListAccount, service_id: uuid::Uuid) -> R<uuid::Uuid> {
             let _gate = self.account_gate.lock().await;
             // Observe a finished previous actor before acquiring the store lock.
             {
@@ -202,7 +212,9 @@ mod windows {
                 let vault = Vault::open(&data_root).map_err(|_| "credential vault unavailable")?;
                 let (policy,auth) = vault.load_scoped(account).map_err(|_| "account authorization unavailable")?;
                 if policy.service_id != service_id { return Err("service identity mismatch"); }
-                let lease = AccountLease { _vault: vault, root:data_root, account, service_id, port:policy.port, drive:policy.drive };
+                policy.validate_authenticated(account).map_err(|_| "authenticated endpoint required")?;
+                vault.check_endpoint_conflicts(account,&policy).map_err(|_| "account mount authority conflict")?;
+                let lease = AccountLease { _vault: vault, root:data_root, account, service_id, policy:policy.clone() };
                 Ok::<_, &'static str>((prepared,lease,policy,auth))
             }).await.map_err(|_| "installation preparation failed")??;
             let lease = Arc::new(prepared);
@@ -240,50 +252,74 @@ mod windows {
         }
         pub(crate) async fn update_openlist(&self, root: PathBuf, account: OpenListAccount,
                                              policy: AccountPolicy, auth: OpenListAuthorization) -> R<()> {
-            let _gate = self.account_gate.lock().await;
-            policy.validate().map_err(|_| "invalid account policy")?;
-            if policy.port == self.port || account.0.is_nil() || auth.wire().len()<16 { return Err("invalid account policy"); }
+            // Move an owned admission guard into the blocking mutation. A
+            // cancelled caller cannot release it while DPAPI/file IO runs.
+            let gate = self.account_gate.clone().lock_owned().await;
+            policy.validate_authenticated(account).map_err(|_| "invalid authenticated account policy")?;
+            if policy.port == self.port || account.0.is_nil() || !auth.valid_authenticated() { return Err("invalid account policy"); }
             {
                 let state=self.state.lock().await;
-                if state.account_lease.as_ref().is_some_and(|a| a.port!=policy.port || a.drive!=policy.drive) {
-                    return Err("service endpoint or drive mismatch");
+                if state.account_lease.as_ref().is_some_and(|a| !a.policy.permits_update(&policy)) {
+                    return Err("account authority expansion or rebind rejected");
                 }
             }
             self.release_account(&root,account,policy.service_id).await?;
-            tokio::task::spawn_blocking(move || {
+            let closing=self.closing.clone();
+            account_mutation(gate,move || {
+                if closing.is_cancelled(){return Err("runtime closed")}
                 let mut vault=Vault::open(&root).map_err(|_| "credential vault unavailable")?;
                 // Rebinding an existing account to another service requires
                 // explicit deletion and a new account; never silently change it.
                 match vault.load_scoped(account) {
-                    Ok((old,_)) if old.service_id != policy.service_id || old.port != policy.port || old.drive != policy.drive => return Err("service identity mismatch"),
+                    Ok((old,_)) if !old.permits_update(&policy) => return Err("account authority expansion or rebind rejected"),
                     Ok(_) | Err(credentials::Error::Missing) => (),
                     Err(_) => return Err("existing account unavailable"),
                 }
+                if closing.is_cancelled(){return Err("runtime closed")}
                 vault.save_scoped(account,&policy,&auth).map_err(|_| "account update failed")
-            }).await.map_err(|_| "account update failed")?
+            }).await
         }
         pub(crate) async fn revoke_openlist(&self, root: PathBuf, account: OpenListAccount, service_id: uuid::Uuid) -> R<()> {
             let _gate = self.account_gate.lock().await;
             self.release_account(&root,account,service_id).await
         }
+        // Delayed host events must identify the session they observed, not
+        // accidentally revoke a replacement session for the same account.
+        // This identifier is not an IPC token and is not persisted.
+        pub(crate) async fn revoke_openlist_generation(&self, root: PathBuf, account: OpenListAccount,
+            service_id: uuid::Uuid, generation: uuid::Uuid) -> R<()> {
+            let _gate=self.account_gate.lock().await;
+            {
+                let state=self.state.lock().await;
+                if state.session.as_ref().is_none_or(|s| s.generation!=generation) ||
+                    state.account_lease.as_ref().is_none_or(|a|
+                        a.root!=root || a.account!=account || a.service_id!=service_id) {
+                    return Err("stale or unrelated session");
+                }
+            }
+            self.release_account(&root,account,service_id).await
+        }
         // Local logout removes the record, not the remote OpenList account.
         pub(crate) async fn logout_openlist(&self, root: PathBuf, account: OpenListAccount, service_id: uuid::Uuid) -> R<()> {
-            let _gate = self.account_gate.lock().await;
+            let gate=self.account_gate.clone().lock_owned().await;
             self.release_account(&root,account,service_id).await?;
-            tokio::task::spawn_blocking(move || {
+            let closing=self.closing.clone();
+            account_mutation(gate,move || {
+                if closing.is_cancelled(){return Err("runtime closed")}
                 let mut vault=Vault::open(&root).map_err(|_| "credential vault unavailable")?;
                 match vault.load_scoped(account) {
                     Ok((old,_)) if old.service_id == service_id => (),
                     Err(credentials::Error::Missing) => return Ok(()),
                     _ => return Err("account or service mismatch"),
                 }
+                if closing.is_cancelled(){return Err("runtime closed")}
                 vault.delete_openlist(account).map_err(|_| "account deletion failed")
-            }).await.map_err(|_| "account deletion failed")?
+            }).await
         }
 
         async fn start_inner<C: Serialize>(&self, inputs: HostInputs, manifest: Manifest, config: C,
                              lease: Option<Arc<installation::Prepared>>, account_lease: Option<Arc<AccountLease>>,
-                             lifetime: Option<Duration>) -> R<()> {
+                             lifetime: Option<Duration>) -> R<uuid::Uuid> {
             let mut state = self.state.lock().await;
             if self.closing.is_cancelled() { return Err("runtime closed"); }
             if let Some(old) = state.session.as_mut() {
@@ -341,8 +377,9 @@ mod windows {
             });
             state.install_lease = lease;
             state.account_lease = account_lease;
-            state.session = Some(Session { cancel, task, grant:session_grant });
-            Ok(())
+            let generation=uuid::Uuid::new_v4();
+            state.session = Some(Session { generation,cancel, task, grant:session_grant });
+            Ok(generation)
         }
     }
 
@@ -467,10 +504,36 @@ mod windows {
         fn config(port: u16) -> Value {
             json!({"port":port,"token":"synthetic-openlist-only","mounts":["/fixture"],"allowed_hosts":["cdn.example.com"],"drives":[],"handoffs":[]})
         }
-        fn installed_policy(port: u16, service_id: uuid::Uuid) -> AccountPolicy {
+        fn installed_policy(port: u16, service_id: uuid::Uuid, endpoint:&credentials::EndpointTrust) -> AccountPolicy {
             AccountPolicy { service_id, port, drive:credentials::Drive::Baidu, mounts: vec!["/fixture".into()],
                 operations:vec![Capability::List,Capability::Resolve,Capability::Refresh],
-                allowed_hosts: vec!["pan.baidu.com".into()], ttl_seconds:90 }
+                allowed_hosts: vec!["pan.baidu.com".into()], ttl_seconds:90, endpoint:Some(endpoint.clone()) }
+        }
+        #[tokio::test]
+        async fn cancelled_account_mutation_retains_gate() {
+            let gate=Arc::new(Mutex::new(()));
+            let owned=gate.clone().lock_owned().await;
+            let (entered_tx,entered_rx)=tokio::sync::oneshot::channel();
+            let (release_tx,release_rx)=std::sync::mpsc::channel();
+            let caller=tokio::spawn(account_mutation(owned,move || {
+                let _=entered_tx.send(());
+                release_rx.recv_timeout(Duration::from_secs(10)).map_err(|_| "fixture timeout")
+            }));
+            tokio::time::timeout(Duration::from_secs(3),entered_rx).await.unwrap().unwrap();
+            caller.abort();
+            assert!(caller.await.unwrap_err().is_cancelled());
+            assert!(gate.try_lock().is_err());
+            release_tx.send(()).unwrap();
+            let _released=tokio::time::timeout(Duration::from_secs(3),gate.lock()).await.unwrap();
+            println!("PASS: cancelled account mutation retains admission until blocking IO ends");
+        }
+        async fn finished(runtime:&Runtime) {
+            tokio::time::timeout(Duration::from_secs(40),async {
+                loop {
+                    if runtime.state.lock().await.session.as_ref().is_some_and(|s|s.task.is_finished()){break}
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }).await.expect("rejected session did not close");
         }
         #[tokio::test]
         #[ignore = "Windows CI; approved candidate and official pinned Node binary"]
@@ -511,9 +574,10 @@ mod windows {
             let core = Core::start(CoreOptions { data_dir:core_dir.clone(), ipc:true, clipboard:false }).await.unwrap();
             let runtime = core.0.ipc.lock().as_ref().unwrap().plugin_runtime.clone();
             let listener = tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            // Test-only loopback service: real HTTP through the trusted broker;
-            // no new production listener. Never print synthetic credentials.
+            let backend_port = listener.local_addr().unwrap().port();
+            // Test-only HTTPS front end over the real existing HTTP service;
+            // neither listener nor the synthetic certificate keys are installed.
+            // Never print synthetic authorization headers.
             use std::sync::atomic::{AtomicUsize,Ordering};
             let old_calls=Arc::new(AtomicUsize::new(0));
             let new_calls=Arc::new(AtomicUsize::new(0));
@@ -538,19 +602,58 @@ mod windows {
             let server=tokio::spawn(async move {let _=axum::serve(listener,app).await;});
             let account=OpenListAccount(uuid::Uuid::new_v4());
             let service_id=uuid::Uuid::new_v4();
+            let fixture=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/plugin-sandbox-stage04b03b02-tls-fixture.mjs");
+            let mut proxy=Command::new(&node_path).arg(fixture).arg(backend_port.to_string())
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true)
+                .spawn().unwrap();
+            use tokio::io::{AsyncBufReadExt,BufReader};
+            let mut line=String::new();
+            let mut reader=BufReader::new(proxy.stdout.take().unwrap());
+            tokio::time::timeout(Duration::from_secs(10),reader.read_line(&mut line)).await.unwrap().unwrap();
+            let meta:Value=serde_json::from_str(&line).unwrap();
+            let port=u16::try_from(meta["port"].as_u64().unwrap()).unwrap();
+            let endpoint=credentials::EndpointTrust{account_id:account.0,service_id,drive:credentials::Drive::Baidu,
+                mount_roots:vec!["/fixture".into()],ca_pem:meta["ca_pem"].as_str().unwrap().into(),
+                leaf_sha256:meta["leaf_sha256"].as_str().unwrap().into()};
             // Installation alone cannot grant a launch without a stored account.
             assert!(runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.is_err());
             assert_eq!(runtime.registry.status("cloud"), PluginStatus::Offline);
             {
                 let mut vault=Vault::open(&core_dir).unwrap();
-                vault.save_scoped(account,&installed_policy(port,service_id),&credentials::OpenListAuthorization::new("synthetic-openlist-only".into()).unwrap()).unwrap();
+                let mut legacy=installed_policy(port,service_id,&endpoint);legacy.endpoint=None;
+                vault.save_scoped(account,&legacy,&OpenListAuthorization::new("synthetic-openlist-only".into()).unwrap()).unwrap();
+            }
+            assert!(runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.is_err());
+            {
+                let mut vault=Vault::open(&core_dir).unwrap();
+                vault.delete_openlist(account).unwrap(); // explicit reprovision
+                let mut wrong=installed_policy(port,service_id,&endpoint);
+                wrong.endpoint.as_mut().unwrap().leaf_sha256="0".repeat(64);
+                vault.save_scoped(account,&wrong,&OpenListAuthorization::new("synthetic-openlist-only".into()).unwrap()).unwrap();
+            }
+            // A reachable service with the wrong pinned leaf never registers,
+            // receives no HTTP authorization and still proves native cleanup.
+            runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.unwrap();
+            finished(&runtime).await;
+            assert_eq!(runtime.registry.status("cloud"),PluginStatus::Offline);
+            assert!(runtime.stop().await.is_some_and(End::cleanup_confirmed));
+            assert_eq!(old_calls.load(Ordering::SeqCst),0);
+            runtime.logout_openlist(core_dir.clone(),account,service_id).await.unwrap();
+            {
+                let mut vault=Vault::open(&core_dir).unwrap();
+                vault.save_scoped(account,&installed_policy(port,service_id,&endpoint),&OpenListAuthorization::new("synthetic-openlist-only".into()).unwrap()).unwrap();
             }
             assert!(runtime.start_installed(root.clone(),core_dir.clone(),account,uuid::Uuid::new_v4()).await.is_err());
-            runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.unwrap();
+            let first_generation=runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.unwrap();
             running(&runtime).await;
             assert!(Vault::open(&core_dir).is_err());
             assert!(runtime.revoke_openlist(core_dir.clone(),OpenListAccount(uuid::Uuid::new_v4()),service_id).await.is_err());
             assert!(runtime.revoke_openlist(core_dir.clone(),account,uuid::Uuid::new_v4()).await.is_err());
+            assert_eq!(runtime.registry.status("cloud"),PluginStatus::Running);
+            let mut rebind=installed_policy(port,service_id,&endpoint);
+            rebind.endpoint.as_mut().unwrap().leaf_sha256="f".repeat(64);
+            assert!(runtime.update_openlist(core_dir.clone(),account,rebind,
+                OpenListAuthorization::new("synthetic-should-not-update".into()).unwrap()).await.is_err());
             assert_eq!(runtime.registry.status("cloud"),PluginStatus::Running);
             use crate::plugin::{Operation,Reply,ErrorCode,CallError};
             let denied=runtime.registry.call("cloud",Operation::List{path:"/other".into()}).await.unwrap().1;
@@ -570,7 +673,7 @@ mod windows {
             let registry=runtime.registry.clone();
             let pending=tokio::spawn(async move {registry.call("cloud",Operation::List{path:"/fixture/slow".into()}).await});
             tokio::time::timeout(Duration::from_secs(10),entered.notified()).await.expect("upstream not entered");
-            runtime.update_openlist(core_dir.clone(),account,installed_policy(port,service_id),
+            runtime.update_openlist(core_dir.clone(),account,installed_policy(port,service_id,&endpoint),
                 OpenListAuthorization::new("synthetic-openlist-replaced".into()).unwrap()).await.unwrap();
             assert!(matches!(pending.await.unwrap(),Err(CallError::Offline)));
             assert_eq!(old_calls.load(Ordering::SeqCst),2);
@@ -582,15 +685,18 @@ mod windows {
             std::fs::write(&worker,b"tampered").unwrap();
             assert!(runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.is_err());
             assert_eq!(installation::rollback(&root).unwrap(),a);
-            runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.unwrap();
+            let second_generation=runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.unwrap();
             running(&runtime).await;
+            assert_ne!(first_generation,second_generation);
+            assert!(runtime.revoke_openlist_generation(core_dir.clone(),account,service_id,first_generation).await.is_err());
+            assert_eq!(runtime.registry.status("cloud"),PluginStatus::Running);
             assert!(matches!(runtime.registry.call("cloud",Operation::List{path:"/fixture".into()}).await.unwrap().1,Reply::Listed{..}));
             assert_eq!(old_calls.load(Ordering::SeqCst),2);
             assert_eq!(new_calls.load(Ordering::SeqCst),1);
             runtime.logout_openlist(core_dir.clone(),account,service_id).await.unwrap();
             assert_eq!(runtime.registry.status("cloud"),PluginStatus::Offline);
             assert!(runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.is_err());
-            let mut expiring=installed_policy(port,service_id);expiring.ttl_seconds=45;
+            let mut expiring=installed_policy(port,service_id,&endpoint);expiring.ttl_seconds=45;
             runtime.update_openlist(core_dir.clone(),account,expiring,
                 OpenListAuthorization::new("synthetic-openlist-restored".into()).unwrap()).await.unwrap();
             runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.unwrap();
@@ -604,11 +710,22 @@ mod windows {
             }).await.expect("hard-expired session did not close");
             assert_eq!(runtime.registry.status("cloud"),PluginStatus::Offline);
             assert!(runtime.stop().await.is_some_and(End::cleanup_confirmed));
-            runtime.update_openlist(core_dir.clone(),account,installed_policy(port,service_id),
+            assert!(runtime.update_openlist(core_dir.clone(),account,installed_policy(port,service_id,&endpoint),
+                OpenListAuthorization::new("synthetic-openlist-restored".into()).unwrap()).await.is_err());
+            // Raising a narrowed TTL requires explicit host reprovisioning.
+            runtime.logout_openlist(core_dir.clone(),account,service_id).await.unwrap();
+            runtime.update_openlist(core_dir.clone(),account,installed_policy(port,service_id,&endpoint),
                 OpenListAuthorization::new("synthetic-openlist-restored".into()).unwrap()).await.unwrap();
+            let generation=runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.unwrap();
+            running(&runtime).await;
+            runtime.revoke_openlist_generation(core_dir.clone(),account,service_id,generation).await.unwrap();
+            assert_eq!(runtime.registry.status("cloud"),PluginStatus::Offline);
+            assert!(matches!(runtime.state.lock().await.last_end,Some(End::Reaped { .. })));
             runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.unwrap();
             running(&runtime).await;
             core.shutdown_for_restart().await;
+            drop(proxy.stdin.take());
+            assert!(tokio::time::timeout(Duration::from_secs(10),proxy.wait()).await.unwrap().unwrap().success());
             server.abort();
             assert_eq!(runtime.registry.status("cloud"),PluginStatus::Offline);
             assert!(matches!(runtime.state.lock().await.last_end,Some(End::Reaped { requested:true, .. })));
@@ -621,6 +738,7 @@ mod windows {
             println!("PASS: installed lifecycle requires a DPAPI-backed account");
             println!("PASS: bound account/service, locked vault, update/logout and installed session cleanup");
             println!("PASS: scoped real HTTP, in-flight revocation, new account snapshot and hard expiry");
+            println!("PASS: installed authenticated HTTPS, pin refusal, stale generation and non-expanding update");
         }
 
         #[tokio::test]
