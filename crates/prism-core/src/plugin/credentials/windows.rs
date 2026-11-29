@@ -4,6 +4,8 @@ use crate::ipc::private_windows as private;
 use std::{ffi::c_void, fs::{self, File}, io::{Read, ErrorKind}, path::{Path, PathBuf}, ptr};
 
 const MAX_BLOB:usize=256*1024;
+const MAX_RECORD:usize=64*1024;
+const SCOPED_MAGIC:&[u8]=b"PRISM-SCOPED-1\0";
 const ROOT:&str="plugin-credentials-v1";
 const MAGIC:&[u8]=b"PRISM-DPAPI-1\0";
 #[repr(C)]
@@ -78,7 +80,7 @@ impl Vault {
         if bytes.len()>MAX_BLOB+MAGIC.len(){return Err(Error::Invalid)}
         let cipher=bytes.strip_prefix(MAGIC).ok_or(Error::Invalid)?;
         let clear=transform(cipher,key,false)?;
-        if clear.0.is_empty()||clear.0.len()>MAX_SECRET{return Err(Error::Invalid)}
+        if clear.0.is_empty()||clear.0.len()>MAX_RECORD{return Err(Error::Invalid)}
         Ok(clear)
     }
     fn delete(&mut self,key:Key)->Result<()> {
@@ -88,7 +90,9 @@ impl Vault {
         }
         storage(fs::remove_file(path))
     }
+    #[cfg(test)]
     pub(crate) fn save_openlist(&mut self,key:OpenListAccount,secret:&OpenListAuthorization)->Result<()>{self.put(Key::OpenList(key),&secret.0)}
+    #[cfg(test)]
     pub(crate) fn load_openlist(&self,key:OpenListAccount)->Result<OpenListAuthorization>{
         let mut secret=self.get(Key::OpenList(key))?;
         // On invalid UTF-8 keep the original buffer in a wiping guard.
@@ -96,15 +100,66 @@ impl Vault {
         let text=String::from_utf8(std::mem::take(&mut secret.0)).map_err(|_|Error::Invalid)?;
         OpenListAuthorization::new(text)
     }
+    pub(crate) fn save_scoped(&mut self,key:OpenListAccount,policy:&AccountPolicy,auth:&OpenListAuthorization)->Result<()> {
+        policy.validate()?;
+        if key.0.is_nil() || auth.0.0.len()<16 {return Err(Error::Invalid)}
+        let meta=serde_json::to_vec(policy).map_err(|_|Error::Invalid)?;
+        let mut record=Secret(Vec::new());
+        record.0.extend_from_slice(SCOPED_MAGIC);
+        record.0.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        record.0.extend_from_slice(&meta);
+        record.0.extend_from_slice(&auth.0.0);
+        if record.0.len()>MAX_RECORD{return Err(Error::Invalid)}
+        self.put(Key::OpenList(key),&record)
+    }
+    pub(crate) fn load_scoped(&self,key:OpenListAccount)->Result<(AccountPolicy,OpenListAuthorization)> {
+        if key.0.is_nil(){return Err(Error::Invalid)}
+        let clear=self.get(Key::OpenList(key))?;
+        let rest=clear.0.strip_prefix(SCOPED_MAGIC).ok_or(Error::Invalid)?;
+        let n=u32::from_le_bytes(rest.get(..4).ok_or(Error::Invalid)?.try_into().map_err(|_|Error::Invalid)?) as usize;
+        let end=4usize.checked_add(n).ok_or(Error::Invalid)?;
+        let policy:AccountPolicy=serde_json::from_slice(rest.get(4..end).ok_or(Error::Invalid)?).map_err(|_|Error::Invalid)?;
+        policy.validate()?;
+        let auth=rest.get(end..).ok_or(Error::Invalid)?;
+        if auth.len()<16||auth.len()>MAX_SECRET{return Err(Error::Invalid)}
+        let auth=std::str::from_utf8(auth).map_err(|_|Error::Invalid)?;
+        Ok((policy,OpenListAuthorization::new(auth.to_owned())?))
+    }
     pub(crate) fn delete_openlist(&mut self,key:OpenListAccount)->Result<()>{self.delete(Key::OpenList(key))}
     pub(crate) fn save_drive(&mut self,key:DriveAccount,secret:&DriveCredential)->Result<()>{self.put(Key::Drive(key),&secret.0)}
-    pub(crate) fn load_drive(&self,key:DriveAccount)->Result<DriveCredential>{Ok(DriveCredential(self.get(Key::Drive(key))?))}
+    pub(crate) fn load_drive(&self,key:DriveAccount)->Result<DriveCredential>{let s=self.get(Key::Drive(key))?;if s.0.len()>MAX_SECRET{return Err(Error::Invalid)}Ok(DriveCredential(s))}
     pub(crate) fn delete_drive(&mut self,key:DriveAccount)->Result<()>{self.delete(Key::Drive(key))}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn actual_scoped_account_record(){
+        let d=tempfile::tempdir().unwrap();
+        let a=OpenListAccount(uuid::Uuid::new_v4());
+        let b=OpenListAccount(uuid::Uuid::new_v4());
+        let service=uuid::Uuid::new_v4();
+        let policy=AccountPolicy{service_id:service,port:5244,drive:Drive::Baidu,mounts:vec!["/fixture".into()],
+            operations:vec![super::super::super::Capability::List],allowed_hosts:vec![],ttl_seconds:60};
+        let token="synthetic-03b-account-auth-unique";
+        let auth=OpenListAuthorization::new(token.into()).unwrap();
+        let mut v=Vault::open(d.path()).unwrap();
+        v.save_openlist(a,&auth).unwrap();assert!(v.load_scoped(a).is_err()); // no legacy implicit authority
+        v.save_scoped(a,&policy,&auth).unwrap();
+        let bytes=fs::read(v.path(Key::OpenList(a))).unwrap();
+        assert!(!bytes.windows(token.len()).any(|w|w==token.as_bytes()));
+        assert!(!bytes.windows(b"/fixture".len()).any(|w|w==b"/fixture"));
+        let (loaded,secret)=v.load_scoped(a).unwrap();
+        assert!(secret.wire()==token && loaded.service_id==service && loaded.port==5244 && loaded.drive==Drive::Baidu);
+        private::write_private(&v.path(Key::OpenList(b)),&bytes).unwrap();
+        assert!(v.load_scoped(b).is_err());
+        let mut wrong=policy.clone();wrong.allowed_hosts=vec!["pan.quark.cn".into()];
+        assert!(v.save_scoped(a,&wrong,&auth).is_err());
+        assert!(fs::read(v.path(Key::OpenList(a))).unwrap()==bytes);
+        v.delete_openlist(a).unwrap();assert!(v.load_scoped(a).is_err());
+        println!("PASS: DPAPI account policy envelope, ciphertext and legacy/cross-account refusal");
+    }
     #[test]
     fn actual_dpapi_roundtrip_and_scope_refusal(){
         let d=tempfile::tempdir().unwrap();
