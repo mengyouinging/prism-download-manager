@@ -51,3 +51,5 @@ jobs:
           if($LASTEXITCODE -ne 0){throw 'typecheck failed'}
           npm test --prefix app
           if($LASTEXITCODE -ne 0){throw 'frontend tests failed'}
+
+# ci-trigger: re-run 04b-01 on b2f0510 after Actions re-enable (2026-11-29)

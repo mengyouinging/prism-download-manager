@@ -86,3 +86,5 @@ jobs:
           if($exit -ne 0 -or -not ($result | Select-String -SimpleMatch 'PASS: actual Core IPC, exclusive grant, digest refusal, AppContainer stop/restart and Core shutdown')) {
             throw 'Supervised AppContainer lifecycle failed or did not run'
           }
+
+# ci-trigger: re-run 04b-01 on b2f0510 after Actions re-enable (2026-11-29)
