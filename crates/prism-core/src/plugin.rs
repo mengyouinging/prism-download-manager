@@ -15,12 +15,13 @@ use credentials::SessionToken;
 pub mod catalog;
 pub mod idm;
 pub(crate) mod runtime;
+pub(crate) mod production;
+mod lease;
 #[cfg(windows)]
 pub(crate) mod installation;
 pub use dispatch::{Reply, CallError, ErrorCode};
 #[cfg(test)] mod supervisor;
 pub const PROTOCOL_VERSION: u32 = 1;
-const LEASE: Duration = Duration::from_secs(30);
 const MAX_SESSIONS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -55,6 +56,7 @@ pub enum PluginError {
     Capacity,
     RandomUnavailable,
     SessionActive,
+    InvalidLease,
 }
 
 fn valid_id(s: &str) -> bool {
@@ -155,8 +157,7 @@ struct Session {
     manifest: Manifest,
     token: SessionToken,
     registered: bool,
-    deadline: Instant,
-    hard_deadline: Option<Instant>,
+    lease: lease::SessionLease,
     work: dispatch::Work,
 }
 
@@ -195,18 +196,17 @@ impl PluginRegistry {
         manifest.validate()?;
         let mut sessions = self.sessions.lock();
         let now = Instant::now();
-        sessions.retain(|_, s| s.deadline > now);
-        if sessions.get(&manifest.id).is_some_and(|s| exclusive || s.hard_deadline.is_some()) {
+        let lease = lease::SessionLease::issue(now, lifetime).ok_or(PluginError::InvalidLease)?;
+        sessions.retain(|_, s| s.lease.live_at(now));
+        if sessions.get(&manifest.id).is_some_and(|s| exclusive || s.lease.is_bounded()) {
             return Err(PluginError::SessionActive);
         }
         if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(&manifest.id) {
             return Err(PluginError::Capacity);
         }
         let token = SessionToken::generate().map_err(|_| PluginError::RandomUnavailable)?;
-        let hard_deadline = lifetime.map(|d| now + d);
-        let deadline = hard_deadline.map_or(now + LEASE, |hard| hard.min(now + LEASE));
         sessions.insert(manifest.id.clone(), Session {
-            manifest, token: token.duplicate(), registered: false, deadline, hard_deadline, work: dispatch::Work::default(),
+            manifest, token: token.duplicate(), registered: false, lease, work: dispatch::Work::default(),
         });
         Ok(token)
     }
@@ -218,8 +218,8 @@ impl PluginRegistry {
     pub fn status(&self, plugin_id: &str) -> PluginStatus {
         let sessions = self.sessions.lock();
         match sessions.get(plugin_id) {
-            Some(s) if s.deadline > Instant::now() && s.registered => PluginStatus::Running,
-            Some(s) if s.deadline > Instant::now() => PluginStatus::Starting,
+            Some(s) if s.lease.live_at(Instant::now()) && s.registered => PluginStatus::Running,
+            Some(s) if s.lease.live_at(Instant::now()) => PluginStatus::Starting,
             _ => PluginStatus::Offline,
         }
     }
@@ -227,7 +227,7 @@ impl PluginRegistry {
     pub(super) fn status_grant(&self, plugin_id: &str, token: &str) -> PluginStatus {
         let sessions = self.sessions.lock();
         match sessions.get(plugin_id) {
-            Some(s) if s.deadline > Instant::now() && same_token(token, &s.token) => {
+            Some(s) if s.lease.live_at(Instant::now()) && same_token(token, &s.token) => {
                 if s.registered { PluginStatus::Running } else { PluginStatus::Starting }
             }
             _ => PluginStatus::Offline,
@@ -238,7 +238,7 @@ impl PluginRegistry {
         let mut sessions = self.sessions.lock();
         let now = Instant::now();
         let s = sessions.get_mut(&req.plugin_id).ok_or(StatusCode::UNAUTHORIZED)?;
-        if s.deadline <= now || !same_token(token, &s.token) {
+        if !s.lease.live_at(now) || !same_token(token, &s.token) {
             return Err(StatusCode::UNAUTHORIZED);
         }
         let declared = s.manifest.capabilities.iter().collect::<std::collections::HashSet<_>>();
@@ -247,8 +247,8 @@ impl PluginRegistry {
             || requested != declared || requested.len() != req.capabilities.len() {
             return Err(StatusCode::BAD_REQUEST);
         }
+        if !s.lease.refresh(now) { return Err(StatusCode::UNAUTHORIZED); }
         s.registered = true;
-        s.deadline = s.hard_deadline.map_or(now + LEASE, |hard| hard.min(now + LEASE));
         Ok(())
     }
 
@@ -256,10 +256,10 @@ impl PluginRegistry {
         let mut sessions = self.sessions.lock();
         let now = Instant::now();
         let s = sessions.get_mut(plugin_id).ok_or(StatusCode::UNAUTHORIZED)?;
-        if !s.registered || s.deadline <= now || !same_token(token, &s.token) {
+        if !s.registered || !s.lease.live_at(now) || !same_token(token, &s.token) {
             return Err(StatusCode::UNAUTHORIZED);
         }
-        s.deadline = s.hard_deadline.map_or(now + LEASE, |hard| hard.min(now + LEASE));
+        if !s.lease.refresh(now) { return Err(StatusCode::UNAUTHORIZED); }
         Ok(())
     }
 }
@@ -408,7 +408,7 @@ mod tests {
             protocol: 1, capabilities: vec![Capability::Resolve, Capability::List, Capability::Refresh] };
         assert_eq!(registry.register(&first.token, req()), Err(StatusCode::UNAUTHORIZED));
         assert!(registry.register(&second.token, req()).is_ok());
-        registry.sessions.lock().get_mut("cloud").unwrap().deadline = Instant::now();
+        registry.sessions.lock().get_mut("cloud").unwrap().lease.expire_for_test(Instant::now());
         assert_eq!(registry.status("cloud"), PluginStatus::Offline);
         assert_eq!(registry.heartbeat(&second.token, "cloud"), Err(StatusCode::UNAUTHORIZED));
     }
