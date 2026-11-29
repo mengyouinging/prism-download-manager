@@ -14,6 +14,8 @@ on:
       - 'crates/prism-core/src/plugin/idm.rs'
       - 'crates/prism-core/src/plugin.rs'
       - 'crates/prism-core/src/plugin/runtime.rs'
+      - 'crates/prism-core/src/plugin/installation.rs'
+      - 'scripts/plugin-stage04b02-candidate.py'
       - 'crates/prism-core/src/plugin/dispatch.rs'
       - 'crates/prism-core/src/ipc.rs'
       - 'crates/prism-core/src/manager/mod.rs'
@@ -51,5 +53,3 @@ jobs:
           if($LASTEXITCODE -ne 0){throw 'typecheck failed'}
           npm test --prefix app
           if($LASTEXITCODE -ne 0){throw 'frontend tests failed'}
-
-# ci-trigger: re-run 04b-01 on b2f0510 after Actions re-enable (2026-11-29)

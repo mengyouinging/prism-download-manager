@@ -12,6 +12,8 @@ on:
       - 'crates/prism-core/src/ipc.rs'
       - 'crates/prism-core/src/plugin.rs'
       - 'crates/prism-core/src/plugin/runtime.rs'
+      - 'crates/prism-core/src/plugin/installation.rs'
+      - 'scripts/plugin-stage04b02-candidate.py'
       - 'crates/prism-core/src/plugin/dispatch.rs'
       - 'crates/prism-core/src/manager/mod.rs'
       - 'crates/prism-core/src/ipc_private_windows.rs'
@@ -86,5 +88,31 @@ jobs:
           if($exit -ne 0 -or -not ($result | Select-String -SimpleMatch 'PASS: actual Core IPC, exclusive grant, digest refusal, AppContainer stop/restart and Core shutdown')) {
             throw 'Supervised AppContainer lifecycle failed or did not run'
           }
-
-# ci-trigger: re-run 04b-01 on b2f0510 after Actions re-enable (2026-11-29)
+      - name: Stage 04B-02 approved installation and installed lifecycle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $pin='86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6'
+          $node=Join-Path $env:RUNNER_TEMP 'prism-stage04b02-node.exe'
+          Invoke-WebRequest -Uri 'https://nodejs.org/dist/v24.22.3/win-x64/node.exe' -MaximumRedirection 0 -OutFile $node
+          if((Get-FileHash $node -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pin){throw 'Approved Node digest mismatch'}
+          $env:PRISM_APPROVED_NODE=$node
+          $candidate=Join-Path $env:RUNNER_TEMP ('prism-stage04b02-candidate-'+[guid]::NewGuid().ToString())
+          python scripts/plugin-stage04b02-candidate.py cloud-stage3d $candidate
+          if($LASTEXITCODE -ne 0){throw 'Canonical approved cloud build failed'}
+          $env:PRISM_APPROVED_MANIFEST=Join-Path $candidate 'manifest.json'
+          $env:PRISM_APPROVED_PAYLOAD=Join-Path $candidate 'cloud-payload.zip'
+          cargo test --locked -p prism-core plugin::installation::tests -- --nocapture
+          if($LASTEXITCODE -ne 0){throw 'Installation policy tests failed'}
+          $archive=@(cargo test --locked -p prism-core --lib plugin::installation::tests::actual_approved_archive_structure -- --ignored --exact --nocapture 2>&1)
+          $exit=$LASTEXITCODE
+          $archive | ForEach-Object { Write-Host $_ }
+          if($exit -ne 0 -or -not ($archive | Select-String -SimpleMatch 'PASS: approved archive and rejected unsafe names')) {
+            throw 'Approved archive structure test failed or did not run'
+          }
+          $result=@(cargo test --locked -p prism-core --lib plugin::runtime::windows::tests::actual_installed_lifecycle -- --ignored --exact --nocapture 2>&1)
+          $exit=$LASTEXITCODE
+          $result | ForEach-Object { Write-Host $_ }
+          if($exit -ne 0 -or -not ($result | Select-String -SimpleMatch 'PASS: pinned installation, leased files, rollback and installed AppContainer lifecycle')) {
+            throw 'Installed AppContainer lifecycle failed or did not run'
+          }
