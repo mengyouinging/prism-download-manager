@@ -2,7 +2,7 @@
 //! Not an installer, not a public start command. The catalog and Tauri UI
 //! remain locked until trusted runtime delivery, installation and download
 //! policy are accepted. No caller may turn candidate paths into authority.
-use super::{Manifest, PluginRegistry, PluginStatus};
+use super::{Manifest, PluginRegistry, PluginStatus, credentials::SessionToken};
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::Mutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -69,11 +69,11 @@ impl Drop for Runtime {
 struct Grant {
     registry: Arc<PluginRegistry>,
     id: String,
-    token: String,
+    token: SessionToken,
 }
 impl Grant {
-    fn revoke(&self) { self.registry.revoke_grant(&self.id, &self.token); }
-    fn status(&self) -> PluginStatus { self.registry.status_grant(&self.id, &self.token) }
+    fn revoke(&self) { self.registry.revoke_grant(&self.id, self.token.wire()); }
+    fn status(&self) -> PluginStatus { self.registry.status_grant(&self.id, self.token.wire()) }
 }
 impl Drop for Grant {
     fn drop(&mut self) { self.revoke(); }
@@ -82,8 +82,9 @@ impl Drop for Grant {
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use crate::plugin::installation;
-    use serde::Deserialize;
+    use crate::plugin::{installation, credentials::{self, BrokerSettings, OpenListAccount, Vault}};
+    use serde::{Deserialize, Serialize};
+    #[cfg(test)]
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use std::{fs::{self, File}, io::Read, os::windows::fs::MetadataExt, path::{Path, PathBuf}, process::Stdio};
@@ -150,24 +151,35 @@ mod windows {
         /// host-only OpenList config. Never expose this to the webview.
         #[cfg(test)]
         async fn start(&self, inputs: HostInputs, manifest: Manifest, config: Value) -> R<()> {
+            if !config.is_object() { return Err("invalid launch input"); }
             self.start_inner(inputs, manifest, config, None).await
         }
 
         /// The installed path cannot accept arbitrary executable paths or
         /// caller-supplied digests. A verified lease is retained by the runtime
         /// and its actor until confirmed cleanup (or process shutdown).
-        pub(crate) async fn start_installed(&self, root: PathBuf, config: Value) -> R<()> {
-            let lease = Arc::new(tokio::task::spawn_blocking(move || installation::prepare(&root))
-                .await.map_err(|_| "installation preparation failed")??);
+        pub(crate) async fn start_installed(&self, root: PathBuf, data_root: PathBuf,
+                                            account: OpenListAccount, settings: BrokerSettings) -> R<()> {
+            // Account authorization is obtained only from the host vault.
+            // This API cannot accept a raw caller-supplied JSON token. The
+            // vault lock is released before launch; live credential changes
+            // and revocation are a separate 04B-03B gate.
+            let (prepared, auth) = tokio::task::spawn_blocking(move || {
+                let prepared = installation::prepare(&root)?;
+                let vault = Vault::open(&data_root).map_err(|_| "credential vault unavailable")?;
+                let auth = vault.load_openlist(account).map_err(|_| "account authorization unavailable")?;
+                Ok::<_, &'static str>((prepared, auth))
+            }).await.map_err(|_| "installation preparation failed")??;
+            let lease = Arc::new(prepared);
             let dir = lease.root();
             let inputs = HostInputs {
                 node: dir.join("host/node.exe"), node_sha256: installation::NODE_SHA.into(),
                 broker: dir.join("host/plugin-broker.mjs"), cloud_root: dir.join("cloud"),
             };
-            self.start_inner(inputs, lease.manifest(), config, Some(lease)).await
+            self.start_inner(inputs, lease.manifest(), settings.wire(&auth), Some(lease)).await
         }
 
-        async fn start_inner(&self, inputs: HostInputs, manifest: Manifest, config: Value,
+        async fn start_inner<C: Serialize>(&self, inputs: HostInputs, manifest: Manifest, config: C,
                              lease: Option<Arc<installation::Prepared>>) -> R<()> {
             let mut state = self.state.lock().await;
             if self.closing.is_cancelled() { return Err("runtime closed"); }
@@ -179,7 +191,7 @@ mod windows {
                 if !end.cleanup_confirmed() { self.close(); return Err("previous cleanup unconfirmed"); }
                 state.install_lease = None;
             }
-            if manifest.id != "cloud" || !config.is_object() { return Err("invalid launch input"); }
+            if manifest.id != "cloud" { return Err("invalid launch input"); }
             // Hash files off the async executor. Keep the admission lock so
             // duplicate starts and stops cannot race through verification.
             let inputs = tokio::task::spawn_blocking(move || { inputs.verify()?; Ok::<_, &'static str>(inputs) })
@@ -187,14 +199,17 @@ mod windows {
             if self.closing.is_cancelled() { return Err("runtime closed"); }
             let grant = Grant {
                 registry: self.registry.clone(), id: manifest.id.clone(),
-                token: self.registry.authorize_exclusive(manifest.clone()).map_err(|_| "grant rejected")?.token,
+                token: self.registry.authorize_exclusive(manifest.clone()).map_err(|_| "grant rejected")?,
             };
-            let mut boot = serde_json::to_vec(&json!({
-                "port": self.port, "token": &grant.token, "plugin_id": &manifest.id,
-                "version": &manifest.version, "config": config,
-            })).map_err(|_| "bootstrap encoding failed")?;
-            if boot.len() >= MAX_BOOT { return Err("bootstrap too large"); }
-            boot.push(b'\n');
+            // Serialize directly to a wiping buffer (no intermediate JSON
+            // Value containing either token in the installed launch path).
+            let mut boot = BootBytes(Vec::new());
+            serde_json::to_writer(&mut boot.0, &Bootstrap {
+                port: self.port, token: grant.token.wire(), plugin_id: &manifest.id,
+                version: &manifest.version, config,
+            }).map_err(|_| "bootstrap encoding failed")?;
+            if boot.0.len() >= MAX_BOOT { return Err("bootstrap too large"); }
+            boot.0.push(b'\n');
             // A fixed broker mode, not a shell command. Clear ambient secrets;
             // the host-only bootstrap goes over stdin, never CLI or a file.
             let mut cmd = Command::new(&inputs.node);
@@ -223,6 +238,13 @@ mod windows {
         }
     }
 
+    #[derive(Serialize)]
+    struct Bootstrap<'a, C> {
+        port: u16, token: &'a str, plugin_id: &'a str, version: &'a str, config: C,
+    }
+    struct BootBytes(Vec<u8>);
+    impl Drop for BootBytes { fn drop(&mut self) { credentials::wipe_wire(&mut self.0); } }
+
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Report {
@@ -239,7 +261,7 @@ mod windows {
         #[serde(rename = "spawnFailed")]
         spawn_failed: bool,
     }
-    async fn supervise(mut child: Child, grant: Grant, boot: Vec<u8>, stop: CancellationToken, closing: CancellationToken) -> End {
+    async fn supervise(mut child: Child, grant: Grant, boot: BootBytes, stop: CancellationToken, closing: CancellationToken) -> End {
         let (Some(mut input), Some(output)) = (child.stdin.take(), child.stdout.take()) else { return End::Unconfirmed; };
         // The trusted broker emits exactly one bounded redacted closure report.
         let mut reader = tokio::spawn(async move {
@@ -253,8 +275,9 @@ mod windows {
             biased;
             _ = closing.cancelled() => false,
             _ = stop.cancelled() => false,
-            r = tokio::time::timeout(Duration::from_secs(4), input.write_all(&boot)) => matches!(r, Ok(Ok(()))),
+            r = tokio::time::timeout(Duration::from_secs(4), input.write_all(&boot.0)) => matches!(r, Ok(Ok(()))),
         };
+        drop(boot);
         // The input handle remains open after the newline-framed bootstrap.
         // The host closing this handle is a separate, reliable stop signal.
         let mut requested = !wrote;
@@ -336,6 +359,10 @@ mod windows {
         fn config(port: u16) -> Value {
             json!({"port":port,"token":"synthetic-openlist-only","mounts":["/fixture"],"allowed_hosts":["cdn.example.com"],"drives":[],"handoffs":[]})
         }
+        fn installed_settings(port: u16) -> BrokerSettings {
+            BrokerSettings { port, mounts: vec!["/fixture".into()], allowed_hosts: vec!["cdn.example.com".into()],
+                drives: vec![], handoffs: vec![] }
+        }
         #[tokio::test]
         #[ignore = "Windows CI; approved candidate and official pinned Node binary"]
         async fn actual_installed_lifecycle() {
@@ -372,11 +399,19 @@ mod windows {
             assert!(installation::prepare(&root).is_err());
             std::fs::remove_file(extra).unwrap();
             let core_dir = d.path().join("core");
-            let core = Core::start(CoreOptions { data_dir:core_dir, ipc:true, clipboard:false }).await.unwrap();
+            let core = Core::start(CoreOptions { data_dir:core_dir.clone(), ipc:true, clipboard:false }).await.unwrap();
             let runtime = core.0.ipc.lock().as_ref().unwrap().plugin_runtime.clone();
             let listener = tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
             let port = listener.local_addr().unwrap().port();
-            runtime.start_installed(root.clone(),config(port)).await.unwrap();
+            let account=OpenListAccount(uuid::Uuid::new_v4());
+            // Installation alone cannot grant a launch without a stored account.
+            assert!(runtime.start_installed(root.clone(),core_dir.clone(),account,installed_settings(port)).await.is_err());
+            assert_eq!(runtime.registry.status("cloud"), PluginStatus::Offline);
+            {
+                let mut vault=Vault::open(&core_dir).unwrap();
+                vault.save_openlist(account,&credentials::OpenListAuthorization::new("synthetic-openlist-only".into()).unwrap()).unwrap();
+            }
+            runtime.start_installed(root.clone(),core_dir.clone(),account,installed_settings(port)).await.unwrap();
             running(&runtime).await;
             assert!(installation::rollback(&root).is_err());
             assert!(installation::install(&root,&manifest_path,&payload_path,&node_path).is_err());
@@ -388,15 +423,20 @@ mod windows {
             // Corrupt the active generation after release; startup fails;
             // rollback must validate the previous generation independently.
             std::fs::write(&worker,b"tampered").unwrap();
-            assert!(runtime.start_installed(root.clone(),config(port)).await.is_err());
+            assert!(runtime.start_installed(root.clone(),core_dir.clone(),account,installed_settings(port)).await.is_err());
             assert_eq!(installation::rollback(&root).unwrap(),a);
-            runtime.start_installed(root.clone(),config(port)).await.unwrap();
+            runtime.start_installed(root.clone(),core_dir.clone(),account,installed_settings(port)).await.unwrap();
             running(&runtime).await;
             core.shutdown_for_restart().await;
             assert_eq!(runtime.registry.status("cloud"),PluginStatus::Offline);
             assert!(matches!(runtime.state.lock().await.last_end,Some(End::Reaped { requested:true, .. })));
             assert_eq!(installation::prepare(&root).unwrap().root(),root.join(a).as_path());
+            // The account store is independent of the installed version and
+            // is never written into the worker's installation directory.
+            let mut vault=Vault::open(&core_dir).unwrap();
+            vault.delete_openlist(account).unwrap();
             println!("PASS: pinned installation, leased files, rollback and installed AppContainer lifecycle");
+            println!("PASS: installed lifecycle requires a DPAPI-backed account");
         }
 
         #[tokio::test]
@@ -463,13 +503,13 @@ mod tests {
         let registry = Arc::new(PluginRegistry::default());
         let first = registry.authorize_exclusive(manifest()).unwrap();
         assert!(matches!(registry.authorize_exclusive(manifest()),Err(PluginError::SessionActive)));
-        let old = Grant { registry:registry.clone(),id:"cloud".into(),token:first.token };
+        let old = Grant { registry:registry.clone(),id:"cloud".into(),token:first };
         assert_eq!(old.status(),PluginStatus::Starting);
-        let next = registry.authorize(manifest()).unwrap();
+        let next = registry.authorize_inner(manifest(), false).unwrap();
         assert_eq!(old.status(),PluginStatus::Offline);
         drop(old);
-        assert_eq!(registry.status_grant("cloud", &next.token),PluginStatus::Starting);
-        drop(Grant { registry:registry.clone(),id:"cloud".into(),token:next.token });
+        assert_eq!(registry.status_grant("cloud", next.wire()),PluginStatus::Starting);
+        drop(Grant { registry:registry.clone(),id:"cloud".into(),token:next });
         assert_eq!(registry.status("cloud"),PluginStatus::Offline);
     }
     #[tokio::test]
