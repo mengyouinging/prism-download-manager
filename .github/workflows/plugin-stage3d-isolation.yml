@@ -154,10 +154,17 @@ jobs:
       - name: Stage 04B-03B scoped broker and absolute grant policy
         shell: pwsh
         run: |
-          $nodeResult=@(node --test --test-name-pattern '03B ' scripts/plugin-sandbox.test.mjs 2>&1)
+          $nodeResult=@(node --test --test-reporter=tap --test-name-pattern '03B ' scripts/plugin-sandbox.test.mjs 2>&1)
           $exit=$LASTEXITCODE
           $nodeResult | ForEach-Object { Write-Host $_ }
-          if($exit -ne 0 -or -not ($nodeResult | Select-String -Pattern '^# pass 7$') -or -not ($nodeResult | Select-String -Pattern '^# fail 0$')){throw 'Scoped broker tests failed or did not run'}
+          if($exit -ne 0){throw "Scoped broker tests exited with code $exit"}
+          $summaryLines=@($nodeResult | ForEach-Object { ([string]$_).Trim() })
+          foreach($summary in @('# tests 7','# pass 7','# fail 0','# cancelled 0','# skipped 0','# todo 0')){
+            if(@($summaryLines | Where-Object { $_ -ceq $summary }).Count -ne 1){
+              throw "Scoped broker tests failed or did not run: expected exactly one TAP summary line '$summary'"
+            }
+          }
+          Write-Host 'Scoped broker TAP summary verified; running absolute grant Rust test'
           $result=@(cargo test --locked -p prism-core --lib plugin::runtime::tests::absolute_grant_expiry_cannot_be_renewed -- --exact --nocapture 2>&1)
           $exit=$LASTEXITCODE
           $result | ForEach-Object { Write-Host $_ }
