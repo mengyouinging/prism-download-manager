@@ -332,6 +332,40 @@ impl Core {
                 .is_some_and(|v| capture::version_older(&v, crate::APP_VERSION))
     }
 
+    // Host-only foundation. The catalog/UI preferences cannot issue a grant.
+    pub(crate) async fn cloud_production_readiness(&self) -> crate::plugin::production::Readiness {
+        let runtime = self.0.ipc.lock().as_ref().map(|s| s.plugin_runtime.clone());
+        match runtime {
+            Some(runtime) => runtime.production_readiness().await,
+            None => crate::plugin::production::Readiness::unavailable(),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn cloud_production_probe(&self, install_root: std::path::PathBuf,
+        account: crate::plugin::credentials::OpenListAccount, service_id: uuid::Uuid)
+        -> crate::plugin::production::Readiness {
+        let runtime = self.0.ipc.lock().as_ref().map(|s| s.plugin_runtime.clone());
+        match runtime {
+            Some(runtime) => runtime.probe_production(install_root, self.0.data_dir.clone(), account, service_id).await,
+            None => crate::plugin::production::Readiness::unavailable(),
+        }
+    }
+
+    // No launch branch until trusted provisioning, live service verification
+    // and production isolation gates have been accepted.
+    pub(crate) async fn cloud_production_start(&self) -> std::result::Result<(), crate::plugin::production::StartDenied> {
+        self.cloud_production_readiness().await.admit_start()
+    }
+
+    pub(crate) async fn cloud_production_stop(&self) -> crate::plugin::production::StopOutcome {
+        let runtime = self.0.ipc.lock().as_ref().map(|s| s.plugin_runtime.clone());
+        match runtime {
+            Some(runtime) => runtime.production_stop().await,
+            None => crate::plugin::production::StopOutcome::Unavailable,
+        }
+    }
+
     pub fn ipc_port(&self) -> Option<u16> {
         self.0.ipc.lock().as_ref().map(|s| s.info.port)
     }
