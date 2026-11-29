@@ -133,7 +133,7 @@ fn reply_ok(m:&Manifest, slot:&Slot, reply:&Reply)->bool {
 }
 
 fn live(s:&Session)->bool {
-    s.registered && s.deadline>Instant::now()
+    s.registered && s.lease.live_at(Instant::now())
 }
 
 impl PluginRegistry {

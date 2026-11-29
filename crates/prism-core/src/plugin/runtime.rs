@@ -2,7 +2,9 @@
 //! Not an installer, not a public start command. The catalog and Tauri UI
 //! remain locked until trusted runtime delivery, installation and download
 //! policy are accepted. No caller may turn candidate paths into authority.
-use super::{Manifest, PluginRegistry, PluginStatus, credentials::SessionToken};
+use super::{Manifest, PluginRegistry, PluginStatus, credentials::SessionToken, production};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::Mutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -42,16 +44,51 @@ pub(crate) struct Runtime {
     state: Mutex<State>,
     #[cfg(windows)]
     account_gate: Arc<Mutex<()>>,
+    #[cfg(windows)]
+    checking: Arc<AtomicBool>,
 }
 
 impl Runtime {
     pub(crate) fn new(port: u16, registry: Arc<PluginRegistry>) -> Self {
         Self { port, registry, closing: CancellationToken::new(), state: Mutex::new(State::default()),
-            #[cfg(windows)] account_gate: Arc::new(Mutex::new(())) }
+            #[cfg(windows)] account_gate: Arc::new(Mutex::new(())),
+            #[cfg(windows)] checking: Arc::new(AtomicBool::new(false)) }
     }
 
     /// Permanently disable new sessions. Safe to call from synchronous Drop.
     pub(crate) fn close(&self) { self.closing.cancel(); }
+
+    // Read the actual generation slot. A completed but unobserved actor is
+    // still Stopping; only the retained End can establish native cleanup.
+    pub(crate) async fn production_readiness(&self) -> production::Readiness {
+        let state = self.state.lock().await;
+        self.readiness_for(&state, production::LocalInputs::Unchecked)
+    }
+
+    fn readiness_for(&self, state: &State, evidence: production::LocalInputs) -> production::Readiness {
+        let active = state.session.as_ref().map(|s| production::Active {
+            cancelled: s.cancel.is_cancelled(), finished: s.task.is_finished(),
+            grant: s.grant.as_ref().map_or(PluginStatus::Offline,
+                |(id, token)| self.registry.status_grant(id, token.wire())),
+        });
+        #[cfg(windows)]
+        let checking = self.checking.load(Ordering::Acquire);
+        #[cfg(not(windows))]
+        let checking = false;
+        let phase = production::phase(production::Observation {
+            active, closing: self.closing.is_cancelled(), checking, last_end: state.last_end,
+        });
+        production::Readiness::assess(cfg!(windows), true, phase, evidence)
+    }
+
+    pub(crate) async fn production_stop(&self) -> production::StopOutcome {
+        #[cfg(windows)]
+        let _gate = self.account_gate.lock().await;
+        let result = self.stop_inner().await;
+        let state = self.state.lock().await;
+        // Retain unconfirmed cleanup even on repeated stop.
+        production::StopOutcome::from_end(result.or(state.last_end))
+    }
 
     /// Await the actor instead of abandoning a child's wait future. Keep the
     /// task in the slot until observed, even if this caller is cancelled.
@@ -182,7 +219,100 @@ mod windows {
         }
     }
 
+    struct PreparedScope {
+        inputs: HostInputs,
+        manifest: Manifest,
+        lease: Arc<installation::Prepared>,
+        account_lease: Arc<AccountLease>,
+        policy: AccountPolicy,
+        auth: OpenListAuthorization,
+    }
+
+    struct ScopeFailure {
+        kind: production::LocalFailure,
+        message: &'static str,
+    }
+
+    fn prepare_scope(root: PathBuf, data_root: PathBuf, account: OpenListAccount,
+                     service_id: uuid::Uuid, ipc_port: u16) -> Result<PreparedScope, ScopeFailure> {
+        use production::LocalFailure::*;
+        let err = |kind, message| ScopeFailure { kind, message };
+        let prepared = installation::prepare(&root).map_err(|e| err(Installation, e))?;
+        let vault = Vault::open(&data_root).map_err(|_| err(CredentialVault, "credential vault unavailable"))?;
+        let (policy, auth) = vault.load_scoped(account).map_err(|_| err(AccountAuthorization, "account authorization unavailable"))?;
+        if policy.service_id != service_id { return Err(err(ServiceIdentity, "service identity mismatch")); }
+        policy.validate_authenticated(account).map_err(|_| err(EndpointPolicy, "authenticated endpoint required"))?;
+        vault.check_endpoint_conflicts(account, &policy).map_err(|_| err(MountAuthority, "account mount authority conflict"))?;
+        let account_lease = Arc::new(AccountLease { _vault: vault, root: data_root, account, service_id, policy: policy.clone() });
+        let lease = Arc::new(prepared);
+        let manifest = lease.manifest();
+        if manifest.id != "cloud" || policy.port == ipc_port
+            || !policy.allowed_hosts.iter().all(|h| manifest.allowed_domains.contains(h))
+            || !policy.operations.iter().all(|c| manifest.capabilities.contains(c)) {
+            return Err(err(ManifestScope, "scope exceeds installed manifest"));
+        }
+        let dir = lease.root();
+        let inputs = HostInputs {
+            node: dir.join("host/node.exe"), node_sha256: installation::NODE_SHA.into(),
+            broker: dir.join("host/plugin-broker.mjs"), cloud_root: dir.join("cloud"),
+        };
+        Ok(PreparedScope { inputs, manifest, lease, account_lease, policy, auth })
+    }
+
+    // Keep admission and checking state alive until blocking IO completes,
+    // even when the caller drops the async probe future.
+    struct Checking(Arc<AtomicBool>);
+    impl Drop for Checking {
+        fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+    }
+
+    async fn probe_io(
+        gate: tokio::sync::OwnedMutexGuard<()>, checking: Checking,
+        operation: impl FnOnce() -> production::LocalInputs + Send + 'static,
+    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, production::LocalInputs), tokio::task::JoinError> {
+        tokio::task::spawn_blocking(move || {
+            let _checking = checking;
+            let evidence = operation();
+            (gate, evidence)
+        }).await
+    }
+
     impl Runtime {
+        pub(crate) async fn probe_production(&self, root: PathBuf, data_root: PathBuf,
+            account: OpenListAccount, service_id: uuid::Uuid) -> production::Readiness {
+            let gate = self.account_gate.clone().lock_owned().await;
+            {
+                let state = self.state.lock().await;
+                if self.closing.is_cancelled() || state.session.is_some() ||
+                    state.last_end == Some(End::Unconfirmed) {
+                    return self.readiness_for(&state, production::LocalInputs::Unchecked);
+                }
+            }
+            self.checking.store(true, Ordering::Release);
+            let checking = Checking(self.checking.clone());
+            let port = self.port;
+            // Local verification only. No network, process, grant or cached
+            // production permission. Drop the verified locks and secret.
+            let result = probe_io(gate, checking, move || {
+                match prepare_scope(root, data_root, account, service_id, port) {
+                    Ok(prepared) => match prepared.inputs.verify() {
+                        Ok(()) => production::LocalInputs::Verified,
+                        Err(_) => production::LocalInputs::Rejected(production::LocalFailure::HostIntegrity),
+                    },
+                    Err(e) => production::LocalInputs::Rejected(e.kind),
+                }
+            }).await;
+            match result {
+                Ok((_gate, evidence)) => {
+                    let state = self.state.lock().await;
+                    self.readiness_for(&state, if self.closing.is_cancelled() {
+                        production::LocalInputs::Unchecked
+                    } else { evidence })
+                }
+                Err(_) => self.production_readiness().await,
+            }
+        }
+
         /// Begin a bounded supervised session (90s native upper bound in
         /// 03H). No automatic restart and no ordinary-process worker fallback.
         /// The caller must supply an independently approved Manifest and
@@ -199,7 +329,7 @@ mod windows {
         /// and its actor until confirmed cleanup (or process shutdown).
         pub(crate) async fn start_installed(&self, root: PathBuf, data_root: PathBuf,
                                             account: OpenListAccount, service_id: uuid::Uuid) -> R<uuid::Uuid> {
-            let _gate = self.account_gate.lock().await;
+            let gate = self.account_gate.clone().lock_owned().await;
             // Observe a finished previous actor before acquiring the store lock.
             {
                 let state = self.state.lock().await;
@@ -207,30 +337,15 @@ mod windows {
                 if state.session.as_ref().is_some_and(|s| !s.task.is_finished()) { return Err("session active"); }
             }
             if self.stop_inner().await.is_some_and(|e| !e.cleanup_confirmed()) { return Err("previous cleanup unconfirmed"); }
-            let (prepared, account_lease, policy, auth) = tokio::task::spawn_blocking(move || {
-                let prepared = installation::prepare(&root)?;
-                let vault = Vault::open(&data_root).map_err(|_| "credential vault unavailable")?;
-                let (policy,auth) = vault.load_scoped(account).map_err(|_| "account authorization unavailable")?;
-                if policy.service_id != service_id { return Err("service identity mismatch"); }
-                policy.validate_authenticated(account).map_err(|_| "authenticated endpoint required")?;
-                vault.check_endpoint_conflicts(account,&policy).map_err(|_| "account mount authority conflict")?;
-                let lease = AccountLease { _vault: vault, root:data_root, account, service_id, policy:policy.clone() };
-                Ok::<_, &'static str>((prepared,lease,policy,auth))
-            }).await.map_err(|_| "installation preparation failed")??;
-            let lease = Arc::new(prepared);
-            let manifest = lease.manifest();
-            if policy.port == self.port || !policy.allowed_hosts.iter().all(|h| manifest.allowed_domains.contains(h))
-                || !policy.operations.iter().all(|c| manifest.capabilities.contains(c)) {
-                return Err("scope exceeds installed manifest");
-            }
-            let dir = lease.root();
-            let inputs = HostInputs {
-                node: dir.join("host/node.exe"), node_sha256: installation::NODE_SHA.into(),
-                broker: dir.join("host/plugin-broker.mjs"), cloud_root: dir.join("cloud"),
-            };
+            let port = self.port;
+            let (PreparedScope { inputs, manifest, lease, account_lease, policy, auth }, _gate) =
+                tokio::task::spawn_blocking(move || -> R<_> {
+                    let prepared = prepare_scope(root, data_root, account, service_id, port).map_err(|e| e.message)?;
+                    Ok((prepared, gate))
+                }).await.map_err(|_| "installation preparation failed")??;
             let lifetime = Duration::from_secs(policy.ttl_seconds);
             self.start_inner(inputs, manifest, policy.wire(account,&auth), Some(lease),
-                Some(Arc::new(account_lease)), Some(lifetime)).await
+                Some(account_lease), Some(lifetime)).await
         }
 
         // All internal account changes serialize against launch and shutdown.
@@ -510,6 +625,28 @@ mod windows {
                 allowed_hosts: vec!["pan.baidu.com".into()], ttl_seconds:90, endpoint:Some(endpoint.clone()) }
         }
         #[tokio::test]
+        async fn cancelled_readiness_probe_retains_admission() {
+            let gate = Arc::new(Mutex::new(()));
+            let guard = gate.clone().lock_owned().await;
+            let checking = Arc::new(AtomicBool::new(true));
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let probe = tokio::spawn(probe_io(guard, Checking(checking.clone()), move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                production::LocalInputs::Verified
+            }));
+            tokio::time::timeout(Duration::from_secs(5), entered_rx).await.unwrap().unwrap();
+            probe.abort();
+            assert!(matches!(probe.await, Err(ref e) if e.is_cancelled()));
+            assert!(checking.load(Ordering::Acquire));
+            assert!(gate.try_lock().is_err());
+            release_tx.send(()).unwrap();
+            let _guard = tokio::time::timeout(Duration::from_secs(5), gate.lock()).await.unwrap();
+            assert!(!checking.load(Ordering::Acquire));
+        }
+
+        #[tokio::test]
         async fn cancelled_account_mutation_retains_gate() {
             let gate=Arc::new(Mutex::new(()));
             let owned=gate.clone().lock_owned().await;
@@ -615,6 +752,15 @@ mod windows {
             let endpoint=credentials::EndpointTrust{account_id:account.0,service_id,drive:credentials::Drive::Baidu,
                 mount_roots:vec!["/fixture".into()],ca_pem:meta["ca_pem"].as_str().unwrap().into(),
                 leaf_sha256:meta["leaf_sha256"].as_str().unwrap().into()};
+            // A local probe can never admit production or issue a grant.
+            use crate::plugin::production::{Blocker, LocalFailure, LocalInputs, Phase, StartDenied, StopOutcome};
+            let absent = core.cloud_production_probe(root.clone(), account, service_id).await;
+            assert_eq!(absent.local_inputs, LocalInputs::Rejected(LocalFailure::AccountAuthorization));
+            let missing = core.cloud_production_probe(d.path().join("missing-store"), account, service_id).await;
+            assert_eq!(missing.local_inputs, LocalInputs::Rejected(LocalFailure::Installation));
+            assert!(!absent.runtime_ready());
+            assert_eq!(core.cloud_production_start().await, Err(StartDenied::StageLocked));
+            assert_eq!(runtime.registry.status("cloud"), PluginStatus::Offline);
             // Installation alone cannot grant a launch without a stored account.
             assert!(runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.is_err());
             assert_eq!(runtime.registry.status("cloud"), PluginStatus::Offline);
@@ -631,12 +777,17 @@ mod windows {
                 wrong.endpoint.as_mut().unwrap().leaf_sha256="0".repeat(64);
                 vault.save_scoped(account,&wrong,&OpenListAuthorization::new("synthetic-openlist-only".into()).unwrap()).unwrap();
             }
+            // Local pin configuration is not proof of the live endpoint.
+            let local_only = core.cloud_production_probe(root.clone(), account, service_id).await;
+            assert_eq!(local_only.local_inputs, LocalInputs::Verified);
+            assert!(local_only.blockers.contains(&Blocker::LiveServiceVerificationPending));
+            assert!(!local_only.runtime_ready());
             // A reachable service with the wrong pinned leaf never registers,
             // receives no HTTP authorization and still proves native cleanup.
             runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.unwrap();
             finished(&runtime).await;
             assert_eq!(runtime.registry.status("cloud"),PluginStatus::Offline);
-            assert!(runtime.stop().await.is_some_and(End::cleanup_confirmed));
+            assert!(matches!(core.cloud_production_stop().await, StopOutcome::Reaped(_)));
             assert_eq!(old_calls.load(Ordering::SeqCst),0);
             runtime.logout_openlist(core_dir.clone(),account,service_id).await.unwrap();
             {
@@ -644,8 +795,18 @@ mod windows {
                 vault.save_scoped(account,&installed_policy(port,service_id,&endpoint),&OpenListAuthorization::new("synthetic-openlist-only".into()).unwrap()).unwrap();
             }
             assert!(runtime.start_installed(root.clone(),core_dir.clone(),account,uuid::Uuid::new_v4()).await.is_err());
+            let rejected = core.cloud_production_probe(root.clone(), account, uuid::Uuid::new_v4()).await;
+            assert_eq!(rejected.local_inputs, LocalInputs::Rejected(LocalFailure::ServiceIdentity));
+            let verified = core.cloud_production_probe(root.clone(), account, service_id).await;
+            assert_eq!(verified.local_inputs, LocalInputs::Verified);
+            assert!(!verified.runtime_ready());
+            assert_eq!(core.cloud_production_start().await, Err(StartDenied::StageLocked));
+            assert_eq!(runtime.registry.status("cloud"), PluginStatus::Offline);
+            println!("PASS: production local probe, missing and mismatched accounts, locked Core start");
             let first_generation=runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.unwrap();
             running(&runtime).await;
+            assert_eq!(core.cloud_production_readiness().await.phase, Phase::Running);
+            assert_eq!(core.cloud_production_probe(root.clone(), account, service_id).await.local_inputs, LocalInputs::Unchecked);
             assert!(Vault::open(&core_dir).is_err());
             assert!(runtime.revoke_openlist(core_dir.clone(),OpenListAccount(uuid::Uuid::new_v4()),service_id).await.is_err());
             assert!(runtime.revoke_openlist(core_dir.clone(),account,uuid::Uuid::new_v4()).await.is_err());
@@ -820,10 +981,10 @@ mod tests {
         let token=registry.authorize_bounded(manifest(),true,Some(Duration::from_secs(10))).unwrap();
         registry.register(token.wire(),super::super::Registration { plugin_id:"cloud".into(),version:"1".into(),
             protocol:1,capabilities:vec![Capability::Resolve] }).unwrap();
-        let hard=registry.sessions.lock().get("cloud").unwrap().hard_deadline.unwrap();
+        let hard=registry.sessions.lock().get("cloud").unwrap().lease.deadlines().1.unwrap();
         registry.heartbeat(token.wire(),"cloud").unwrap();
-        assert_eq!(registry.sessions.lock().get("cloud").unwrap().deadline,hard);
-        {let mut all=registry.sessions.lock();let s=all.get_mut("cloud").unwrap();s.deadline=std::time::Instant::now();s.hard_deadline=Some(s.deadline);}
+        assert_eq!(registry.sessions.lock().get("cloud").unwrap().lease.deadlines().0,hard);
+        registry.sessions.lock().get_mut("cloud").unwrap().lease.expire_absolute_for_test(std::time::Instant::now());
         assert_eq!(registry.status_grant("cloud",token.wire()),PluginStatus::Offline);
         assert!(registry.heartbeat(token.wire(),"cloud").is_err());
         let next=registry.authorize_bounded(manifest(),true,Some(Duration::from_secs(60))).unwrap();
@@ -849,5 +1010,66 @@ mod tests {
         assert_eq!(runtime.stop().await,Some(End::Unconfirmed));
         assert!(runtime.closing.is_cancelled());
         assert!(runtime.state.lock().await.session.is_none());
+        assert_eq!(runtime.production_readiness().await.phase, production::Phase::RecoveryRequired);
+        assert_eq!(runtime.production_stop().await, production::StopOutcome::Unconfirmed);
+    }
+
+    #[tokio::test]
+    async fn supervision_survives_expired_grant_without_renewing_it() {
+        let registry = Arc::new(PluginRegistry::default());
+        let runtime = Runtime::new(1234, registry.clone());
+        let registration = || super::super::Registration {
+            plugin_id:"cloud".into(), version:"1".into(), protocol:1,
+            capabilities:vec![Capability::Resolve],
+        };
+        let mut retired: Option<SessionToken> = None;
+        let mut generations = Vec::new();
+        // Simulated native actor results; real native cleanup is covered by
+        // actual_installed_lifecycle. No wall-clock sleep or production grant.
+        for _ in 0..2 {
+            let token = registry.authorize_bounded(manifest(), true, Some(Duration::from_secs(90))).unwrap();
+            let generation = uuid::Uuid::new_v4();
+            generations.push(generation);
+            let cancel = CancellationToken::new();
+            let actor_cancel = cancel.clone();
+            let task = tokio::spawn(async move {
+                actor_cancel.cancelled().await;
+                End::Reaped { requested:true, broker_code:0, forced:false }
+            });
+            runtime.state.lock().await.session = Some(Session {
+                generation, cancel, task, grant:Some(("cloud".into(), token.duplicate())),
+            });
+            assert_eq!(runtime.production_readiness().await.phase, production::Phase::Starting);
+            registry.register(token.wire(), registration()).unwrap();
+            assert_eq!(runtime.production_readiness().await.phase, production::Phase::Running);
+            if let Some(old) = retired.as_ref() {
+                assert!(registry.register(old.wire(), registration()).is_err());
+                assert!(registry.heartbeat(old.wire(), "cloud").is_err());
+                registry.revoke_grant("cloud", old.wire());
+                assert_eq!(registry.status_grant("cloud", token.wire()), PluginStatus::Running);
+            }
+            registry.sessions.lock().get_mut("cloud").unwrap().lease.expire_absolute_for_test(std::time::Instant::now());
+            assert!(registry.heartbeat(token.wire(), "cloud").is_err());
+            assert_eq!(runtime.production_readiness().await.phase, production::Phase::Stopping);
+            assert!(matches!(runtime.production_stop().await, production::StopOutcome::Reaped(_)));
+            assert_eq!(runtime.production_readiness().await.phase, production::Phase::Stopped);
+            assert!(!runtime.closing.is_cancelled());
+            assert_eq!(registry.status("cloud"), PluginStatus::Offline);
+            retired = Some(token);
+        }
+        assert_ne!(generations[0], generations[1]);
+    }
+
+    #[tokio::test]
+    async fn core_production_interfaces_without_ipc_fail_closed() {
+        use crate::manager::{Core, CoreOptions};
+        let d = tempfile::tempdir().unwrap();
+        let core = Core::start(CoreOptions { data_dir:d.path().into(), ipc:false, clipboard:false }).await.unwrap();
+        let r = core.cloud_production_readiness().await;
+        assert_eq!(r.phase, production::Phase::Unavailable);
+        assert!(!r.runtime_ready());
+        assert_eq!(core.cloud_production_start().await, Err(production::StartDenied::StageLocked));
+        assert_eq!(core.cloud_production_stop().await, production::StopOutcome::Unavailable);
+        core.shutdown().await;
     }
 }

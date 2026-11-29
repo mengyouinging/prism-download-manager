@@ -182,7 +182,7 @@ impl AccountPolicy {
             Drive::Mobile => &["caiyun.139.com"], Drive::Tianyi => &["cloud.189.cn"],
             Drive::Xunlei => &["pan.xunlei.com"], Drive::Uc => &["drive.uc.cn"],
         };
-        if self.service_id.is_nil() || self.port == 0 || !(1..=90).contains(&self.ttl_seconds)
+        if self.service_id.is_nil() || self.port == 0 || !(1..=super::lease::MAX_SCOPED_LIFETIME.as_secs()).contains(&self.ttl_seconds)
             || self.mounts.is_empty() || self.mounts.len() > 32 || !self.mounts.iter().all(|m| valid_mount(m))
             || self.mounts.iter().collect::<HashSet<_>>().len() != self.mounts.len()
             || self.operations.is_empty() || self.operations.iter().collect::<HashSet<_>>().len() != self.operations.len()
