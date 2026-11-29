@@ -124,6 +124,9 @@ jobs:
           foreach($marker in @('PASS: bound account/service, locked vault, update/logout and installed session cleanup','PASS: scoped real HTTP, in-flight revocation, new account snapshot and hard expiry')) {
             if(-not ($result | Select-String -SimpleMatch $marker)){throw 'Stage 04B-03B actual scoped lifecycle did not run'}
           }
+          if(-not ($result | Select-String -SimpleMatch 'PASS: installed authenticated HTTPS, pin refusal, stale generation and non-expanding update')){
+            throw 'Installed authenticated lifecycle did not run'
+          }
       - name: Stage 04B-03A credential boundaries, DPAPI and private ACL
         shell: pwsh
         run: |
@@ -136,6 +139,9 @@ jobs:
           }
           if(-not ($result | Select-String -SimpleMatch 'PASS: DPAPI account policy envelope, ciphertext and legacy/cross-account refusal')) {
             throw 'Scoped account envelope test did not run'
+          }
+          foreach($marker in @('PASS: authenticated account authority and non-expanding policy','PASS: DPAPI authenticated endpoint binding and mount conflict refusal')){
+            if(-not ($result | Select-String -SimpleMatch $marker)){throw 'Authenticated credential authority tests did not run'}
           }
           $acl=@(cargo test --locked -p prism-core --lib ipc::private_windows::tests::actual_private_acl_and_rejected_broad_acl -- --exact --nocapture 2>&1)
           $exit=$LASTEXITCODE
@@ -169,3 +175,24 @@ jobs:
           $exit=$LASTEXITCODE
           $result | ForEach-Object { Write-Host $_ }
           if($exit -ne 0 -or -not ($result | Select-String -SimpleMatch 'test result: ok. 1 passed; 0 failed')) {throw 'Absolute grant test failed or did not run'}
+      - name: Stage 04B-03B-02 authenticated endpoint, mount and cancellation policy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $nodeResult=@(node --test --test-reporter=tap --test-name-pattern '03B02 ' scripts/plugin-sandbox.test.mjs 2>&1)
+          $exit=$LASTEXITCODE
+          $nodeResult | ForEach-Object { Write-Host $_ }
+          if($exit -ne 0){throw "Authenticated broker tests exited with code $exit"}
+          $summaryLines=@($nodeResult | ForEach-Object { ([string]$_).Trim() })
+          foreach($summary in @('# tests 10','# pass 10','# fail 0','# cancelled 0','# skipped 0','# todo 0')){
+            if(@($summaryLines | Where-Object { $_ -ceq $summary }).Count -ne 1){
+              throw "Authenticated broker tests failed or did not run: expected exactly one TAP summary line '$summary'"
+            }
+          }
+          Write-Host 'Authenticated broker TAP summary verified; running account mutation cancellation test'
+          $result=@(cargo test --locked -p prism-core --lib plugin::runtime::windows::tests::cancelled_account_mutation_retains_gate -- --exact --nocapture 2>&1)
+          $exit=$LASTEXITCODE
+          $result | ForEach-Object { Write-Host $_ }
+          if($exit -ne 0 -or -not ($result | Select-String -SimpleMatch 'test result: ok. 1 passed; 0 failed') -or -not ($result | Select-String -SimpleMatch 'PASS: cancelled account mutation retains admission until blocking IO ends')){
+            throw 'Account mutation cancellation test failed or did not run'
+          }
