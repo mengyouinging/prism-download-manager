@@ -154,7 +154,6 @@ impl PluginRegistry {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn revoke_grant(&self,id:&str,token:&str){
         let mut all=self.sessions.lock();
         if all.get(id).is_some_and(|s|same_token(token,&s.token)){
