@@ -17,6 +17,8 @@ pub mod idm;
 pub(crate) mod runtime;
 pub(crate) mod production;
 mod lease;
+#[cfg(any(windows, test))]
+mod long_supervision;
 #[cfg(windows)]
 pub(crate) mod installation;
 pub use dispatch::{Reply, CallError, ErrorCode};
