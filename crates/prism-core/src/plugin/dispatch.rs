@@ -141,7 +141,7 @@ impl PluginRegistry {
     pub async fn call(
         &self, plugin_id:&str, op:Operation
     )->Result<(String,Reply),CallError> {
-        let (id,rx)={
+        let (id,rx,grant)={
             let mut all=self.sessions.lock();
             let s=all.get_mut(plugin_id)
                 .filter(|s|live(s))
@@ -159,20 +159,34 @@ impl PluginRegistry {
             s.work.slot=Some(Slot{
                 id:id.clone(),op:Some(op),cap,parent,tx
             });
-            (id,rx)
+            (id,rx,s.token.duplicate())
         };
         match tokio::time::timeout(Duration::from_secs(20),rx).await {
-            Ok(Ok(r))=>r.map(|reply|(id,reply)),
+            Ok(Ok(r))=>{
+                // Completion may have been queued before expiry/revocation,
+                // but not delivered to the host until after a replacement.
+                // Recheck the exact grant under the registry lock, not just ID.
+                let all=self.sessions.lock();
+                if !all.get(plugin_id).is_some_and(|s|live(s)&&same_token(grant.wire(),&s.token)) {
+                    return Err(CallError::Offline);
+                }
+                r.map(|reply|(id,reply))
+            },
             Ok(Err(_))=>Err(CallError::Offline),
             Err(_)=>{
                 let mut all=self.sessions.lock();
-                if let Some(s)=all.get_mut(plugin_id)
-                    && s.work.slot.as_ref().is_some_and(|q|q.id==id){
-                    s.work.slot=None;
-                }
+                let Some(s)=all.get_mut(plugin_id).filter(|s|live(s)&&same_token(grant.wire(),&s.token)) else {
+                    return Err(CallError::Offline);
+                };
+                if s.work.slot.as_ref().is_some_and(|q|q.id==id) { s.work.slot=None; }
                 Err(CallError::Timeout)
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_job_id(&self,id:&str)->Option<String> {
+        self.sessions.lock().get(id)?.work.slot.as_ref().map(|q|q.id.clone())
     }
 
     pub(super) fn revoke_grant(&self,id:&str,token:&str){
@@ -230,4 +244,44 @@ pub(super) fn routes(r:Arc<PluginRegistry>)->Router{
         .route("/v1/plugins/check_job",post(check_job))
         .layer(DefaultBodyLimit::max(64*1024))
         .with_state(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn queued_completion_cannot_cross_grant_replacement() {
+        let registry = Arc::new(PluginRegistry::default());
+        let manifest = Manifest { id:"cloud".into(), name:"fixture".into(), version:"1".into(),
+            upstream_repo:"https://example.com/repo".into(), upstream_version_or_commit:"fixture".into(),
+            update_url:"https://example.com/releases".into(), checksum:"a".repeat(64),
+            capabilities:vec![Capability::List], allowed_domains:vec!["example.com".into()] };
+        let token = registry.authorize_bounded(manifest.clone(), true, Some(Duration::from_secs(90))).unwrap();
+        let register = || Registration { plugin_id:"cloud".into(), version:"1".into(), protocol:1,
+            capabilities:vec![Capability::List] };
+        registry.register(token.wire(), register()).unwrap();
+        let cloned = registry.clone();
+        let pending = tokio::spawn(async move { cloned.call("cloud", Operation::List { path:"/fixture".into() }).await });
+        let id = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(id) = registry.pending_job_id("cloud") { break id; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {}", token.wire()).parse().unwrap());
+        assert!(poll(State(registry.clone()), headers.clone(), Json(Heartbeat { plugin_id:"cloud".into() })).await.unwrap().0.is_some());
+        // Current-thread test: poll and complete have no suspension point.
+        // Replace the grant before the awakened caller can observe the result.
+        assert_eq!(complete(State(registry.clone()), headers, Json(serde_json::from_value(json!({
+            "plugin_id":"cloud", "id":id, "reply":{"kind":"listed","files":[]}
+        })).unwrap())).await, Ok(StatusCode::NO_CONTENT));
+        registry.revoke_grant("cloud", token.wire());
+        let next = registry.authorize_bounded(manifest, true, Some(Duration::from_secs(90))).unwrap();
+        registry.register(next.wire(), register()).unwrap();
+        assert!(matches!(pending.await.unwrap(), Err(CallError::Offline)));
+        assert_eq!(registry.status_grant("cloud", next.wire()), PluginStatus::Running);
+    }
 }

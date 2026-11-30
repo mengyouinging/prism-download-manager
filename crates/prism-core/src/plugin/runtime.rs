@@ -35,6 +35,8 @@ struct State {
     install_lease: Option<Arc<super::installation::Prepared>>,
     #[cfg(windows)]
     account_lease: Option<Arc<windows::AccountLease>>,
+    #[cfg(windows)]
+    long: Option<windows::LongRun>,
 }
 
 pub(crate) struct Runtime {
@@ -46,13 +48,19 @@ pub(crate) struct Runtime {
     account_gate: Arc<Mutex<()>>,
     #[cfg(windows)]
     checking: Arc<AtomicBool>,
+    #[cfg(windows)]
+    long_cancel: CancellationToken,
+    #[cfg(windows)]
+    long_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Runtime {
     pub(crate) fn new(port: u16, registry: Arc<PluginRegistry>) -> Self {
         Self { port, registry, closing: CancellationToken::new(), state: Mutex::new(State::default()),
             #[cfg(windows)] account_gate: Arc::new(Mutex::new(())),
-            #[cfg(windows)] checking: Arc::new(AtomicBool::new(false)) }
+            #[cfg(windows)] checking: Arc::new(AtomicBool::new(false)),
+            #[cfg(windows)] long_cancel: CancellationToken::new(),
+            #[cfg(windows)] long_task: Mutex::new(None) }
     }
 
     /// Permanently disable new sessions. Safe to call from synchronous Drop.
@@ -82,20 +90,62 @@ impl Runtime {
     }
 
     pub(crate) async fn production_stop(&self) -> production::StopOutcome {
-        #[cfg(windows)]
-        let _gate = self.account_gate.lock().await;
-        let result = self.stop_inner().await;
-        let state = self.state.lock().await;
-        // Retain unconfirmed cleanup even on repeated stop.
-        production::StopOutcome::from_end(result.or(state.last_end))
+        production::StopOutcome::from_end(self.stop_for_user(true).await)
     }
 
     /// Await the actor instead of abandoning a child's wait future. Keep the
     /// task in the slot until observed, even if this caller is cancelled.
     pub(crate) async fn stop(&self) -> Option<End> {
+        self.stop_for_user(false).await
+    }
+
+    async fn stop_for_user(&self, retain_last: bool) -> Option<End> {
+        let result = {
+            #[cfg(windows)]
+            let _gate = self.account_gate.lock().await;
+            #[cfg(windows)]
+            self.block_long().await;
+            let result = self.stop_inner().await;
+            // If the long actor already observed the native report, retain
+            // the unconfirmed outcome for Core shutdown (not a fresh proof).
+            let state = self.state.lock().await;
+            #[cfg(windows)]
+            let retain_last = retain_last || (state.long.is_some() && state.last_end == Some(End::Unconfirmed));
+            result.or(if retain_last { state.last_end } else { None })
+        };
         #[cfg(windows)]
-        let _gate = self.account_gate.lock().await;
-        self.stop_inner().await
+        self.join_long().await;
+        result
+    }
+
+    // Called under account_gate; stop/revoke invalidates all unused approvals.
+    #[cfg(windows)]
+    async fn block_long(&self) {
+        let mut state = self.state.lock().await;
+        if let Some(run) = state.long.as_mut() {
+            run.budget.block();
+            // Linearize terminal revocation before any subsequent await. A
+            // cancelled stop/mutation caller cannot leave a live grant while
+            // the long monitor is being stopped.
+            if let Some(session) = state.session.as_ref() {
+                if let Some((id, token)) = &session.grant {
+                    self.registry.revoke_grant(id, token.wire());
+                }
+                session.cancel.cancel();
+            }
+            self.long_cancel.cancel();
+        }
+    }
+
+    #[cfg(windows)]
+    async fn join_long(&self) {
+        if !self.long_cancel.is_cancelled() && !self.closing.is_cancelled() { return; }
+        let mut task = self.long_task.lock().await;
+        if let Some(join) = task.as_mut() {
+            // Do not take the handle before await: cancelled stop retains it.
+            if (&mut *join).await.is_err() { self.close(); }
+            *task = None;
+        }
     }
 
     async fn stop_inner(&self) -> Option<End> {
@@ -108,6 +158,11 @@ impl Runtime {
         let result = (&mut session.task).await.unwrap_or(End::Unconfirmed);
         state.session = None;
         state.last_end = Some(result);
+        #[cfg(windows)]
+        if let Some(run) = state.long.as_mut() {
+            run.budget.retired(result, run.observed_running, std::time::Instant::now());
+            run.observed_running = false;
+        }
         if !result.cleanup_confirmed() { self.close(); }
         #[cfg(windows)]
         if result.cleanup_confirmed() { state.install_lease = None; state.account_lease = None; }
@@ -133,8 +188,13 @@ impl Drop for Grant {
 }
 
 #[cfg(windows)]
+pub(crate) use windows::LongSnapshot;
+
+#[cfg(windows)]
 mod windows {
     use super::*;
+    use crate::plugin::long_supervision::Budget;
+    use std::time::Instant;
     use crate::plugin::{installation, credentials::{self, AccountPolicy, OpenListAccount, OpenListAuthorization, Vault}};
     use serde::{Deserialize, Serialize};
     #[cfg(test)]
@@ -207,7 +267,12 @@ mod windows {
         if file_sha(path, max)? != expected { return Err("host input digest mismatch"); }
         Ok(())
     }
+    struct VerifiedInputs(HostInputs);
     impl HostInputs {
+        fn into_verified(self) -> R<VerifiedInputs> {
+            self.verify()?;
+            Ok(VerifiedInputs(self))
+        }
         fn verify(&self) -> R<()> {
             check(&self.node, &self.node_sha256, 128 * 1024 * 1024)?;
             check(&self.broker, &hex::encode(Sha256::digest(include_bytes!("../../../../scripts/plugin-broker.mjs"))), 512 * 1024)?;
@@ -216,6 +281,93 @@ mod windows {
             check(&self.cloud_root.join("src/sandbox-worker.mjs"), WORKER_SHA, 512 * 1024)?;
             check(&self.cloud_root.join("src/sandbox-adapter.mjs"), ADAPTER_SHA, 512 * 1024)?;
             Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct LongScope {
+        root: PathBuf,
+        data_root: PathBuf,
+        account: OpenListAccount,
+        service_id: uuid::Uuid,
+    }
+    pub(super) struct LongRun {
+        id: uuid::Uuid,
+        scope: LongScope,
+        pub(super) budget: Budget,
+        ticks: u64,
+        pub(super) observed_running: bool,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct LongSnapshot {
+        pub(crate) id: uuid::Uuid,
+        pub(crate) elapsed: Duration,
+        pub(crate) ticks: u64,
+        pub(crate) attempts: u32,
+        pub(crate) failures: u32,
+        pub(crate) reaped: u32,
+        pub(crate) next_epoch: Option<u32>,
+        pub(crate) blocked: bool,
+    }
+
+    // A panic/abort of the supervisory task is not a reason to leave a grant
+    // alive. Normal exits have an explicit stop or Core close signal.
+    struct MonitorGuard { closing: CancellationToken, stopped: CancellationToken }
+    impl Drop for MonitorGuard {
+        fn drop(&mut self) {
+            if !self.stopped.is_cancelled() { self.closing.cancel(); }
+        }
+    }
+
+    async fn monitor_long(runtime: std::sync::Weak<Runtime>, closing: CancellationToken,
+                          stopped: CancellationToken, _guard: MonitorGuard) {
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = stopped.cancelled() => {
+                    // The explicit stop has revoked the grant already. Reap
+                    // even if its initiating future was cancelled. If it
+                    // completed, this is an idempotent observation.
+                    if let Some(runtime) = runtime.upgrade() {
+                        let _gate = runtime.account_gate.lock().await;
+                        runtime.stop_inner().await;
+                    }
+                    break;
+                }
+                _ = closing.cancelled() => {
+                    if let Some(runtime) = runtime.upgrade() {
+                        let _gate = runtime.account_gate.lock().await;
+                        runtime.stop_inner().await;
+                    }
+                    break;
+                }
+                _ = tick.tick() => (),
+            }
+            let Some(runtime) = runtime.upgrade() else { break; };
+            // Preparation, stop, and account mutations retain admission. Never
+            // start/replace a worker here, and never wait behind a blocking IO
+            // gate while holding another lock.
+            let Ok(_gate) = runtime.account_gate.try_lock() else { continue; };
+            let (reap, terminal) = {
+                let mut state = runtime.state.lock().await;
+                let idle = state.session.is_none();
+                let finished = state.session.as_ref().is_some_and(|s| s.task.is_finished());
+                let running = state.session.as_ref().and_then(|s| s.grant.as_ref())
+                    .is_some_and(|(id, token)| runtime.registry.status_grant(id, token.wire()) == PluginStatus::Running);
+                let Some(run) = state.long.as_mut() else { break; };
+                let now = Instant::now();
+                run.ticks = run.ticks.saturating_add(1);
+                run.observed_running |= running;
+                if idle { run.budget.abandon_pending(now); }
+                let horizon = run.budget.expired(now);
+                if horizon { run.budget.block(); }
+                (finished || (horizon && !idle), horizon || (idle && run.budget.blocked))
+            };
+            if reap { runtime.stop_inner().await; }
+            if terminal { stopped.cancel(); break; }
         }
     }
 
@@ -313,14 +465,82 @@ mod windows {
             }
         }
 
+        /// Internal opt-in supervisor only. Opening it does not issue a grant,
+        /// read a secret, spawn a worker, or unlock the production start API.
+        /// One lifetime per Runtime; terminal stop/revoke cannot be rearmed.
+        pub(crate) async fn open_long_supervision(self: &Arc<Self>, root: PathBuf, data_root: PathBuf,
+            account: OpenListAccount, service_id: uuid::Uuid) -> R<uuid::Uuid> {
+            let _gate = self.account_gate.try_lock().map_err(|_| "supervision admission busy")?;
+            // Never wait for the monitor's join lock while holding admission:
+            // a stopping monitor may itself need admission to finish reaping.
+            let mut task = self.long_task.try_lock().map_err(|_| "supervision joining")?;
+            let mut state = self.state.lock().await;
+            if self.closing.is_cancelled() || self.long_cancel.is_cancelled() ||
+                state.session.is_some() || state.long.is_some() || task.is_some() ||
+                state.last_end == Some(End::Unconfirmed) {
+                return Err("supervision unavailable");
+            }
+            if account.0.is_nil() || service_id.is_nil() { return Err("invalid supervision scope"); }
+            let id = uuid::Uuid::new_v4();
+            state.long = Some(LongRun { id, scope: LongScope { root, data_root, account, service_id },
+                budget: Budget::new(Instant::now()), ticks: 0, observed_running: false });
+            let closing = self.closing.clone();
+            let stopped = self.long_cancel.clone();
+            let guard = MonitorGuard { closing: closing.clone(), stopped: stopped.clone() };
+            *task = Some(tokio::spawn(monitor_long(Arc::downgrade(self), closing, stopped, guard)));
+            Ok(id)
+        }
+
+        pub(crate) async fn long_snapshot(&self) -> Option<LongSnapshot> {
+            let state = self.state.lock().await;
+            let run = state.long.as_ref()?;
+            let now = Instant::now();
+            let blocked = self.closing.is_cancelled() || self.long_cancel.is_cancelled() ||
+                run.budget.blocked || run.budget.expired(now);
+            Some(LongSnapshot { id: run.id, elapsed: run.budget.elapsed(now), ticks: run.ticks,
+                attempts: run.budget.attempts, failures: run.budget.failures, reaped: run.budget.reaped,
+                next_epoch: if blocked || state.session.is_some() { None } else { run.budget.next(now) }, blocked })
+        }
+
+        /// A new explicit trusted-host decision for this supervisor and exact
+        /// ordinal. No cached credential, queued approval, automatic retry or
+        /// worker-originated grant. Re-read the approved install and DPAPI
+        /// account on every accepted attempt. An abandoned attempt is consumed.
+        pub(crate) async fn approve_long_epoch(&self, supervisor: uuid::Uuid, ordinal: u32) -> R<uuid::Uuid> {
+            // Busy approvals are refused rather than queued for a later
+            // epoch. The caller must make a fresh explicit host decision.
+            let gate = self.account_gate.clone().try_lock_owned().map_err(|_| "supervision admission busy")?;
+            if self.long_task.try_lock().map_err(|_| "supervision joining")?
+                .as_ref().is_none_or(|task| task.is_finished()) {
+                return Err("supervision actor unavailable");
+            }
+            let scope = {
+                let mut state = self.state.lock().await;
+                if self.closing.is_cancelled() || self.long_cancel.is_cancelled() ||
+                    state.session.is_some() || state.last_end == Some(End::Unconfirmed) {
+                    return Err("supervision admission denied");
+                }
+                let run = state.long.as_mut().ok_or("supervision unavailable")?;
+                if run.id != supervisor || !run.budget.admit(ordinal, Instant::now()) {
+                    return Err("stale approval or admission budget exhausted");
+                }
+                run.scope.clone()
+            };
+            self.launch_installed(gate, scope.root, scope.data_root, scope.account, scope.service_id).await
+        }
+
         /// Begin a bounded supervised session (90s native upper bound in
         /// 03H). No automatic restart and no ordinary-process worker fallback.
         /// The caller must supply an independently approved Manifest and
         /// host-only OpenList config. Never expose this to the webview.
         #[cfg(test)]
         async fn start(&self, inputs: HostInputs, manifest: Manifest, config: Value) -> R<()> {
-            let _gate = self.account_gate.lock().await;
+            let gate = self.account_gate.clone().lock_owned().await;
+            if self.state.lock().await.long.is_some() { return Err("supervision owns admission"); }
             if !config.is_object() { return Err("invalid launch input"); }
+            let (inputs, _gate) = tokio::task::spawn_blocking(move || -> R<_> {
+                Ok((inputs.into_verified()?, gate))
+            }).await.map_err(|_| "host input verification failed")??;
             self.start_inner(inputs, manifest, config, None, None, None).await.map(|_| ())
         }
 
@@ -334,14 +554,25 @@ mod windows {
             {
                 let state = self.state.lock().await;
                 if self.closing.is_cancelled() { return Err("runtime closed"); }
+                if state.long.is_some() { return Err("supervision owns admission"); }
                 if state.session.as_ref().is_some_and(|s| !s.task.is_finished()) { return Err("session active"); }
             }
             if self.stop_inner().await.is_some_and(|e| !e.cleanup_confirmed()) { return Err("previous cleanup unconfirmed"); }
+            self.launch_installed(gate, root, data_root, account, service_id).await
+        }
+
+        async fn launch_installed(&self, gate: tokio::sync::OwnedMutexGuard<()>, root: PathBuf,
+            data_root: PathBuf, account: OpenListAccount, service_id: uuid::Uuid) -> R<uuid::Uuid> {
             let port = self.port;
-            let (PreparedScope { inputs, manifest, lease, account_lease, policy, auth }, _gate) =
+            let ((inputs, manifest, lease, account_lease, policy, auth), _gate) =
                 tokio::task::spawn_blocking(move || -> R<_> {
-                    let prepared = prepare_scope(root, data_root, account, service_id, port).map_err(|e| e.message)?;
-                    Ok((prepared, gate))
+                    let PreparedScope { inputs, manifest, lease, account_lease, policy, auth } =
+                        prepare_scope(root, data_root, account, service_id, port).map_err(|e| e.message)?;
+                    // Both verified filesystem/vault leases and admission are
+                    // retained across all digest IO. No detached verification
+                    // may admit a second launch or mutation.
+                    let inputs = inputs.into_verified()?;
+                    Ok(((inputs, manifest, lease, account_lease, policy, auth), gate))
                 }).await.map_err(|_| "installation preparation failed")??;
             let lifetime = Duration::from_secs(policy.ttl_seconds);
             self.start_inner(inputs, manifest, policy.wire(account,&auth), Some(lease),
@@ -356,12 +587,20 @@ mod windows {
             {
                 let state = self.state.lock().await;
                 if self.closing.is_cancelled() { return Err("runtime closed"); }
+                if state.long.as_ref().is_some_and(|run|
+                    run.scope.data_root.as_path() != root || run.scope.account != account ||
+                    run.scope.service_id != service_id) {
+                    return Err("account or service mismatch");
+                }
                 if let Some(a) = &state.account_lease {
                     if a.root.as_path() != root || a.account != account || a.service_id != service_id {
                         return Err("account or service mismatch");
                     }
                 } else if state.session.is_some() { return Err("unrelated session active"); }
             }
+            // Matching account mutation or revoke terminates this supervisor's
+            // admission, including the idle window between grants.
+            self.block_long().await;
             if self.stop_inner().await.is_some_and(|e| !e.cleanup_confirmed()) { return Err("cleanup unconfirmed"); }
             Ok(())
         }
@@ -432,7 +671,7 @@ mod windows {
             }).await
         }
 
-        async fn start_inner<C: Serialize>(&self, inputs: HostInputs, manifest: Manifest, config: C,
+        async fn start_inner<C: Serialize>(&self, inputs: VerifiedInputs, manifest: Manifest, config: C,
                              lease: Option<Arc<installation::Prepared>>, account_lease: Option<Arc<AccountLease>>,
                              lifetime: Option<Duration>) -> R<uuid::Uuid> {
             let mut state = self.state.lock().await;
@@ -447,11 +686,14 @@ mod windows {
                 state.account_lease = None;
             }
             if manifest.id != "cloud" { return Err("invalid launch input"); }
-            // Hash files off the async executor. Keep the admission lock so
-            // duplicate starts and stops cannot race through verification.
-            let inputs = tokio::task::spawn_blocking(move || { inputs.verify()?; Ok::<_, &'static str>(inputs) })
-                .await.map_err(|_| "host input verification failed")??;
+            // The caller verified inputs under the owned admission guard;
+            // installed inputs still have their exclusive resource leases.
+            let VerifiedInputs(inputs) = inputs;
             if self.closing.is_cancelled() { return Err("runtime closed"); }
+            if state.long.as_ref().is_some_and(|run| !run.budget.can_spawn(Instant::now()) ||
+                lifetime.is_none() || account_lease.is_none() || lease.is_none()) {
+                return Err("supervision admission expired or unscoped");
+            }
             let grant = Grant {
                 registry: self.registry.clone(), id: manifest.id.clone(),
                 token: self.registry.authorize_bounded(manifest.clone(), true, lifetime).map_err(|_| "grant rejected")?,
@@ -476,6 +718,9 @@ mod windows {
                 if let Some(value) = std::env::var_os(key) { cmd.env(key, value); }
             }
             if self.closing.is_cancelled() { return Err("runtime closed"); }
+            if state.long.as_ref().is_some_and(|run| !run.budget.can_spawn(Instant::now())) {
+                return Err("supervision admission expired");
+            }
             let child = cmd.spawn().map_err(|_| "broker spawn failed")?;
             let cancel = CancellationToken::new();
             let stop = cancel.clone();
@@ -494,6 +739,10 @@ mod windows {
             state.account_lease = account_lease;
             let generation=uuid::Uuid::new_v4();
             state.session = Some(Session { generation,cancel, task, grant:session_grant });
+            if let Some(run) = state.long.as_mut() {
+                run.observed_running = false;
+                run.budget.launched();
+            }
             Ok(generation)
         }
     }
@@ -672,6 +921,155 @@ mod windows {
                 }
             }).await.expect("rejected session did not close");
         }
+        #[tokio::test]
+        async fn actual_long_admission_failure_budget() {
+            let d = tempfile::tempdir().unwrap();
+            let runtime = Arc::new(Runtime::new(1234, Arc::new(PluginRegistry::default())));
+            let account = OpenListAccount(uuid::Uuid::new_v4());
+            let service = uuid::Uuid::new_v4();
+            let id = runtime.open_long_supervision(d.path().join("missing"), d.path().join("vault"), account, service).await.unwrap();
+            let attempted = Instant::now();
+            assert!(runtime.approve_long_epoch(id, 1).await.is_err());
+            // Monitor consumes the abandoned approval even if preparation
+            // returned an error; it may not issue a grant or retry on its own.
+            let ready = tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let s = runtime.long_snapshot().await.unwrap();
+                    assert_eq!(s.attempts, 1);
+                    assert_eq!(runtime.registry.status("cloud"), PluginStatus::Offline);
+                    if s.next_epoch == Some(2) { break s; }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await.unwrap();
+            // A real 2s backoff begins when the monitor observes failed IO.
+            assert!(attempted.elapsed() >= Duration::from_secs(2));
+            assert_eq!(ready.failures, 1);
+            assert!(runtime.approve_long_epoch(id, 1).await.is_err());
+            assert!(runtime.approve_long_epoch(id, 2).await.is_err());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let s = runtime.long_snapshot().await.unwrap();
+                    if s.blocked {
+                        assert_eq!(s.attempts, 2); assert_eq!(s.failures, 2);
+                        assert_eq!(s.reaped, 0); assert_eq!(s.next_epoch, None);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await.unwrap();
+            assert!(runtime.approve_long_epoch(id, 3).await.is_err());
+            assert_eq!(runtime.stop().await, None);
+            assert!(runtime.long_task.lock().await.is_none());
+            assert_eq!(runtime.registry.status("cloud"), PluginStatus::Offline);
+        }
+
+        // Executed inside actual_installed_lifecycle using the same real
+        // HTTPS fixture and approved AppContainer resources, but a fresh Core.
+        // No simulated actor, injected clock, or early deadline mutation.
+        async fn actual_long_supervision(root: PathBuf, core_dir: PathBuf, account: OpenListAccount,
+            service_id: uuid::Uuid, endpoint: &credentials::EndpointTrust, port: u16,
+            entered: Arc<tokio::sync::Notify>) {
+            use crate::plugin::{CallError, Operation, Reply};
+            let core = Core::start(CoreOptions { data_dir:core_dir.clone(), ipc:true, clipboard:false }).await.unwrap();
+            let runtime = core.0.ipc.lock().as_ref().unwrap().plugin_runtime.clone();
+            runtime.update_openlist(core_dir.clone(), account, installed_policy(port, service_id, endpoint),
+                OpenListAuthorization::new("synthetic-openlist-restored".into()).unwrap()).await.unwrap();
+            let begun = Instant::now();
+            let supervisor = runtime.open_long_supervision(root.clone(), core_dir.clone(), account, service_id).await.unwrap();
+            assert_eq!(runtime.registry.status("cloud"), PluginStatus::Offline);
+            assert!(runtime.open_long_supervision(root.clone(), core_dir.clone(), account, service_id).await.is_err());
+            assert!(runtime.start_installed(root.clone(), core_dir.clone(), account, service_id).await.is_err());
+            assert!(runtime.approve_long_epoch(uuid::Uuid::new_v4(), 1).await.is_err());
+            assert!(runtime.approve_long_epoch(supervisor, 2).await.is_err());
+            let first = runtime.approve_long_epoch(supervisor, 1).await.unwrap();
+            running(&runtime).await;
+            let first_token = runtime.state.lock().await.session.as_ref().unwrap().grant.as_ref().unwrap().1.duplicate();
+            let hard = runtime.registry.sessions.lock().get("cloud").unwrap().lease.deadlines().1.unwrap();
+            assert!(hard.saturating_duration_since(begun) >= Duration::from_secs(90));
+            assert!(runtime.approve_long_epoch(supervisor, 2).await.is_err());
+            assert!(Vault::open(&core_dir).is_err());
+            assert!(installation::prepare(&root).is_err());
+            assert!(matches!(runtime.registry.call("cloud", Operation::List { path:"/fixture".into() }).await.unwrap().1,
+                Reply::Listed { .. }));
+            let ticks = runtime.long_snapshot().await.unwrap().ticks;
+            // Keep the real heartbeat path active almost to the hard boundary.
+            // Upstream fixture delays /fixture/slow by 15s; broker request
+            // timeout is 8s. Begin within 4s of the actual host deadline so
+            // native expiry, not the ordinary request timeout, cancels it.
+            tokio::time::sleep_until(tokio::time::Instant::from_std(hard - Duration::from_secs(4))).await;
+            assert_eq!(runtime.registry.status_grant("cloud", first_token.wire()), PluginStatus::Running);
+            assert_eq!(runtime.registry.sessions.lock().get("cloud").unwrap().lease.deadlines().1, Some(hard));
+            let registry = runtime.registry.clone();
+            let pending = tokio::spawn(async move { registry.call("cloud", Operation::List { path:"/fixture/slow".into() }).await });
+            tokio::time::timeout(Duration::from_secs(3), entered.notified()).await.expect("slow upstream not entered before expiry");
+            let old_job = runtime.registry.pending_job_id("cloud").expect("in-flight job missing");
+            assert!(Instant::now() < hard);
+            tokio::time::sleep_until(tokio::time::Instant::from_std(hard + Duration::from_millis(100))).await;
+            assert_eq!(runtime.registry.status_grant("cloud", first_token.wire()), PluginStatus::Offline);
+            assert!(runtime.registry.heartbeat(first_token.wire(), "cloud").is_err());
+            assert!(matches!(tokio::time::timeout(Duration::from_secs(35), pending).await.unwrap().unwrap(), Err(CallError::Offline)));
+            let idle = tokio::time::timeout(Duration::from_secs(40), async {
+                loop {
+                    let s = runtime.long_snapshot().await.unwrap();
+                    if s.reaped == 1 && s.next_epoch == Some(2) { break s; }
+                    assert!(!s.blocked, "supervision blocked: {s:?}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }).await.expect("native expiry cleanup or bounded backoff did not complete");
+            assert!(idle.elapsed > Duration::from_secs(90) && begun.elapsed() > Duration::from_secs(90));
+            assert_eq!(idle.id, supervisor);
+            assert!(idle.ticks > ticks);
+            assert_eq!(idle.attempts, 1);
+            assert!(!runtime.long_task.lock().await.as_ref().unwrap().is_finished());
+            {
+                let state = runtime.state.lock().await;
+                assert!(state.session.is_none());
+                assert!(state.last_end.is_some_and(End::cleanup_confirmed));
+                assert!(state.account_lease.is_none() && state.install_lease.is_none());
+            }
+            assert!(Vault::open(&core_dir).is_ok());
+            assert!(installation::prepare(&root).is_ok());
+            // An idle supervisor never issues a replacement by itself.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(runtime.long_snapshot().await.unwrap().attempts, 1);
+            assert_eq!(runtime.registry.status("cloud"), PluginStatus::Offline);
+            assert!(runtime.approve_long_epoch(supervisor, 1).await.is_err());
+            println!("long_supervisor_elapsed_ms={} ticks={} attempts={} reaped={}",
+                idle.elapsed.as_millis(), idle.ticks, idle.attempts, idle.reaped);
+            println!("PASS: actual long supervisor exceeded 90s with expired grant reaped and no automatic issuance");
+
+            let second = runtime.approve_long_epoch(supervisor, 2).await.unwrap();
+            running(&runtime).await;
+            let second_token = runtime.state.lock().await.session.as_ref().unwrap().grant.as_ref().unwrap().1.duplicate();
+            assert_ne!(first, second);
+            assert!(!second_token.matches(first_token.wire()));
+            assert!(runtime.revoke_openlist_generation(core_dir.clone(), account, service_id, first).await.is_err());
+            let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+            let url = format!("http://127.0.0.1:{}/v1/plugins/complete", runtime.port);
+            let stale = json!({"plugin_id":"cloud","id":old_job,"reply":{"kind":"listed","files":[]}});
+            assert_eq!(http.post(&url).bearer_auth(first_token.wire()).json(&stale).send().await.unwrap().status(), 401);
+            assert_eq!(http.post(&url).bearer_auth(second_token.wire()).json(&stale).send().await.unwrap().status(), 404);
+            assert_eq!(runtime.registry.status_grant("cloud", second_token.wire()), PluginStatus::Running);
+            assert!(matches!(runtime.registry.call("cloud", Operation::List { path:"/fixture".into() }).await.unwrap().1,
+                Reply::Listed { .. }));
+            // Matching revoke is terminal for this supervisor. A fresh epoch
+            // request cannot re-arm it, and no legacy start bypass is allowed.
+            runtime.revoke_openlist_generation(core_dir.clone(), account, service_id, second).await.unwrap();
+            assert_eq!(runtime.registry.status("cloud"), PluginStatus::Offline);
+            assert!(runtime.long_snapshot().await.unwrap().blocked);
+            assert!(runtime.approve_long_epoch(supervisor, 3).await.is_err());
+            assert!(runtime.start_installed(root.clone(), core_dir.clone(), account, service_id).await.is_err());
+            assert!(runtime.open_long_supervision(root.clone(), core_dir.clone(), account, service_id).await.is_err());
+            assert!(Vault::open(&core_dir).is_ok());
+            assert!(installation::prepare(&root).is_ok());
+            assert!(!core.cloud_production_readiness().await.runtime_ready());
+            core.shutdown_for_restart().await;
+            assert!(runtime.long_task.lock().await.is_none());
+            assert!(runtime.state.lock().await.last_end.is_some_and(End::cleanup_confirmed));
+            assert_eq!(runtime.registry.status("cloud"), PluginStatus::Offline);
+            println!("PASS: fresh approved generation, late IPC refusal and terminal revoke");
+        }
+
         #[tokio::test]
         #[ignore = "Windows CI; approved candidate and official pinned Node binary"]
         async fn actual_installed_lifecycle() {
@@ -885,6 +1283,8 @@ mod windows {
             runtime.start_installed(root.clone(),core_dir.clone(),account,service_id).await.unwrap();
             running(&runtime).await;
             core.shutdown_for_restart().await;
+            actual_long_supervision(root.clone(), d.path().join("long-core"), account, service_id,
+                &endpoint, port, entered.clone()).await;
             drop(proxy.stdin.take());
             assert!(tokio::time::timeout(Duration::from_secs(10),proxy.wait()).await.unwrap().unwrap().success());
             server.abort();
