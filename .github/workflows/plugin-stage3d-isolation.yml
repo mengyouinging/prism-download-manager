@@ -14,6 +14,7 @@ on:
       - 'crates/prism-core/src/plugin/runtime.rs'
       - 'crates/prism-core/src/plugin/production.rs'
       - 'crates/prism-core/src/plugin/lease.rs'
+      - 'crates/prism-core/src/plugin/long_supervision.rs'
       - 'crates/prism-core/src/plugin/installation.rs'
       - 'crates/prism-core/src/plugin/credentials.rs'
       - 'crates/prism-core/src/plugin/credentials/**'
@@ -111,6 +112,22 @@ jobs:
               throw "Production foundation test failed or did not run: $test"
             }
           }
+      - name: Stage 04B-04-02 bounded admission and exact-grant delivery
+        shell: pwsh
+        run: |
+          foreach($test in @(
+            'plugin::long_supervision::tests::fresh_approval_budget_backoff_and_horizon',
+            'plugin::long_supervision::tests::failed_preparation_and_native_uncertainty_fail_closed',
+            'plugin::dispatch::tests::queued_completion_cannot_cross_grant_replacement',
+            'plugin::runtime::windows::tests::actual_long_admission_failure_budget'
+          )){
+            $result=@(cargo test --locked -p prism-core --lib $test -- --exact --nocapture 2>&1)
+            $exit=$LASTEXITCODE
+            $result | ForEach-Object { Write-Host $_ }
+            if($exit -ne 0 -or -not ($result | Select-String -SimpleMatch 'test result: ok. 1 passed; 0 failed')){
+              throw "Long supervision policy test failed or did not run: $test"
+            }
+          }
       - name: Stage 04B-02 approved installation and installed lifecycle
         shell: pwsh
         run: |
@@ -141,6 +158,14 @@ jobs:
           }
           if(-not ($result | Select-String -SimpleMatch 'PASS: production local probe, missing and mismatched accounts, locked Core start')){
             throw 'Production local readiness probe did not run'
+          }
+          foreach($marker in @('PASS: actual long supervisor exceeded 90s with expired grant reaped and no automatic issuance','PASS: fresh approved generation, late IPC refusal and terminal revoke')) {
+            if(-not ($result | Select-String -SimpleMatch $marker)){throw "Long supervision integration did not run: $marker"}
+          }
+          $elapsed=@($result | Select-String -Pattern 'long_supervisor_elapsed_ms=([0-9]+) ticks=([0-9]+) attempts=1 reaped=1')
+          if($elapsed.Count -ne 1){throw 'Missing unique real long supervisor timing evidence'}
+          if([long]$elapsed[0].Matches[0].Groups[1].Value -le 90000 -or [long]$elapsed[0].Matches[0].Groups[2].Value -lt 1){
+            throw 'Actual supervisor did not exceed 90 seconds'
           }
           if(-not ($result | Select-String -SimpleMatch 'PASS: installed lifecycle requires a DPAPI-backed account')) {
             throw 'Installed credential integration did not run'
