@@ -9,7 +9,14 @@
     "url": "https://nodejs.org/dist/v24.22.3/win-x64/node.exe",
     "path": "host/node.exe",
     "sha256": "86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6",
-    "max_bytes": 134217728
+    "max_bytes": 134217728,
+    "bytes": 93944648,
+    "distribution": {
+      "filename": "node-v24.22.3-win-x64.zip",
+      "url": "https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip",
+      "sha256": "e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f",
+      "max_bytes": 134217728
+    }
   },
   "host_scripts": [
     {
@@ -112,6 +119,15 @@
         "bytes": 157,
         "sha256": "5aac9368e6489f5f87f3a08b6601a81c2cdef855a2f991ff7210a7e924591d81"
       }
-    ]
+    ],
+    "packager": {
+      "path": "scripts/package.py",
+      "bytes": 2929,
+      "sha256": "7ba4e08021a5bed59b3d257b4d0152ef16b8f90f992d9a2b8521da21683a0184"
+    },
+    "source_archive": {
+      "bytes": 33616,
+      "sha256": "c87729cc56399b9fa1ddf08ddb6fcc5c82d63c7d77d417f462e5b3e854fc7d9e"
+    }
   }
 }
