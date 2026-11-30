@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "resource_set": "prism-plugin-windows-x64-v1",
+  "target": "x86_64-pc-windows-msvc",
+  "status": "locked-inputs-only",
+  "runtime_ready": false,
+  "node": {
+    "version": "24.22.3",
+    "url": "https://nodejs.org/dist/v24.22.3/win-x64/node.exe",
+    "path": "host/node.exe",
+    "sha256": "86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6",
+    "max_bytes": 134217728
+  },
+  "host_scripts": [
+    {
+      "source": "scripts/plugin-broker.mjs",
+      "path": "host/plugin-broker.mjs",
+      "encoding": "lf",
+      "bytes": 33815,
+      "sha256": "020dcb3e2285b9edbdae1454641568177b1a71381935461b354579b16b8efc17"
+    },
+    {
+      "source": "scripts/plugin-sandbox-launch.ps1",
+      "path": "host/plugin-sandbox-launch.ps1",
+      "encoding": "crlf",
+      "bytes": 37727,
+      "sha256": "7cd429593d41a5ce89b3a81259ca635c044bebf3402e7f7443348a9ead389dbd"
+    }
+  ],
+  "cloud": {
+    "repository": "mengyouinging/prism-cloud-plugins",
+    "revision": "252529671c5464ddfdf546b4001173dc5d3b3ab6",
+    "candidate_version": "0.3.0-dev.edbacb91f652aef5",
+    "manifest": {
+      "path": "manifest.json",
+      "bytes": 685,
+      "sha256": "b7c7a53d171b3114cfa19b56084ed333fae42f6691d5395d117c112989209889"
+    },
+    "payload": {
+      "path": "cloud-payload.zip",
+      "bytes": 25323,
+      "sha256": "edbacb91f652aef53eeca5a5ca245ae46a977fe2b2134b84d6b17cb36a5cc0db"
+    },
+    "payload_files": [
+      {
+        "path": "LICENSE",
+        "bytes": 1083,
+        "sha256": "cb4e21d5cd81cdd47b7237476cbf2fc38d7322f2c92a1c71477b03791fd85673"
+      },
+      {
+        "path": "drives/123.json",
+        "bytes": 138,
+        "sha256": "fabf3544dfae80b98bb821d881e56d08b2599c8600e3a2b93f9069aa7c49e1ac"
+      },
+      {
+        "path": "drives/ali.json",
+        "bytes": 169,
+        "sha256": "1c925481ac218b72e186f929c4a0e11698d93a3002e288615233a78954633f18"
+      },
+      {
+        "path": "drives/baidu.json",
+        "bytes": 142,
+        "sha256": "12355a4e21b93262699d238d6c83610665efed6eb2fd0cb4697d73e227ab91ce"
+      },
+      {
+        "path": "drives/mobile.json",
+        "bytes": 150,
+        "sha256": "b08a3b52650ddaf3db6f8d09fee4ed8afd1701fed17e5d3e6a6beed9c0530662"
+      },
+      {
+        "path": "drives/quark.json",
+        "bytes": 141,
+        "sha256": "088bc7ed0bf84fe6d46e6855c158623da8c2bf3be004d9675dd3ad009f93c432"
+      },
+      {
+        "path": "drives/tianyi.json",
+        "bytes": 142,
+        "sha256": "6990610f4f948eddafc9e1ba51b26b1f93d675ef17be60346a0509e95091466b"
+      },
+      {
+        "path": "drives/uc.json",
+        "bytes": 133,
+        "sha256": "3f5abe74d3fc0e27c8c07471e067206147bab1a5a7a3ec6844bfc86386352ed8"
+      },
+      {
+        "path": "drives/xunlei.json",
+        "bytes": 144,
+        "sha256": "5e9307b82c5ee6a89e9432b2d011f0e7e1e40e51f19a19162473b6275ad47bb4"
+      },
+      {
+        "path": "src/adapter.mjs",
+        "bytes": 9729,
+        "sha256": "73384aff4bbab390eec4f28367490dc7306353fd27c9b006e248ce5136997531"
+      },
+      {
+        "path": "src/sandbox-adapter.mjs",
+        "bytes": 8375,
+        "sha256": "f478c8d6df6f44b79bcfba6b1fed59a07dd5f838d81d666098bc0e960b0a7883"
+      },
+      {
+        "path": "src/sandbox-worker.mjs",
+        "bytes": 1892,
+        "sha256": "2f8e764e6efa1c6b31b303e3b8046c37deee36754105cf34fa451041fe97ab16"
+      },
+      {
+        "path": "src/worker.mjs",
+        "bytes": 1380,
+        "sha256": "f7194d8ba311b905b4c0f77f7642a15165bffa711ab65f0e211f5684eb6fde62"
+      },
+      {
+        "path": "upstream-lock.json",
+        "bytes": 157,
+        "sha256": "5aac9368e6489f5f87f3a08b6601a81c2cdef855a2f991ff7210a7e924591d81"
+      }
+    ]
+  }
+}
