@@ -37,12 +37,18 @@ class ResourceLockTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.verify(changed)
         for key, value in [("sha256", "0"*64), ("max_bytes", 256*1024*1024),
-                           ("url", "https://example.invalid/node.exe")]:
+                           ("url", "https://example.invalid/node.exe"), ("bytes", 93944647), ("bytes", True)]:
             with self.subTest(node=key):
                 changed = copy.deepcopy(self.lock)
                 changed["node"][key] = value
                 with self.assertRaises(ValueError):
                     self.verify(changed)
+        for key, value in [("sha256", "0"*64), ("url", "https://example.invalid/node.zip"),
+                           ("filename", "../node.zip"), ("max_bytes", 1)]:
+            changed = copy.deepcopy(self.lock)
+            changed["node"]["distribution"][key] = value
+            with self.assertRaises(ValueError):
+                self.verify(changed)
         changed = copy.deepcopy(self.lock)
         changed["cloud"]["revision"] = "0"*40
         with self.assertRaises(ValueError):
@@ -56,6 +62,8 @@ class ResourceLockTests(unittest.TestCase):
             lambda m: m["cloud"]["payload_files"][0].update(path="../LICENSE"),
             lambda m: m["cloud"]["payload_files"][0].update(sha256="0"*64),
             lambda m: m["cloud"]["payload"].update(sha256="0"*64),
+            lambda m: m["cloud"]["packager"].update(sha256="0"*64),
+            lambda m: m["cloud"]["source_archive"].update(bytes=1),
         ]:
             changed = copy.deepcopy(self.lock)
             mutate(changed)

@@ -20,6 +20,14 @@ INSTALL = "crates/prism-core/src/plugin/installation.rs"
 CANDIDATE_BUILDER = "scripts/plugin-stage04b02-candidate.py"
 CLOUD_REVISION = "252529671c5464ddfdf546b4001173dc5d3b3ab6"
 NODE_VERSION = "24.22.3"
+NODE_BYTES = 93944648
+# Official release SHASUMS in https://nodejs.org/en/blog/release/v24.22.3.
+# The distribution pin binds the complete original LICENSE as well as node.exe.
+NODE_DISTRIBUTION_SHA = "e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f"
+CLOUD_PACKAGER_SHA = "7ba4e08021a5bed59b3d257b4d0152ef16b8f90f992d9a2b8521da21683a0184"
+CLOUD_PACKAGER_BYTES = 2929
+CLOUD_ARCHIVE_SHA = "c87729cc56399b9fa1ddf08ddb6fcc5c82d63c7d77d417f462e5b3e854fc7d9e"
+CLOUD_ARCHIVE_BYTES = 33616
 HOST_PATHS = (
     ("scripts/plugin-broker.mjs", "host/plugin-broker.mjs", "lf"),
     ("scripts/plugin-sandbox-launch.ps1", "host/plugin-sandbox-launch.ps1", "crlf"),
@@ -108,12 +116,21 @@ def validate_lock(root, lock):
     pins, files = compiled_pins(root)
 
     node = lock["node"]
-    exact_keys(node, "version url path sha256 max_bytes", "Node")
+    exact_keys(node, "version url path sha256 max_bytes bytes distribution", "Node")
     require(node["version"] == NODE_VERSION and
             node["url"] == f"https://nodejs.org/dist/v{NODE_VERSION}/win-x64/node.exe" and
             node["path"] == "host/node.exe" and
             pinned_digest(node["sha256"]) == pins["NODE_SHA"] and
-            positive_size(node["max_bytes"]) == pins["max_node"], "Changed Node identity")
+            positive_size(node["max_bytes"]) == pins["max_node"] and
+            positive_size(node["bytes"]) == NODE_BYTES <= node["max_bytes"], "Changed Node identity")
+    dist = node["distribution"]
+    exact_keys(dist, "filename url sha256 max_bytes", "Node distribution")
+    filename = f"node-v{NODE_VERSION}-win-x64.zip"
+    require(dist["filename"] == filename and
+            dist["url"] == f"https://nodejs.org/dist/v{NODE_VERSION}/{filename}" and
+            pinned_digest(dist["sha256"]) == NODE_DISTRIBUTION_SHA and
+            positive_size(dist["max_bytes"]) == 128 * 1024 * 1024,
+            "Changed Node distribution identity")
     host = lock["host_scripts"]
     require(type(host) is list and len(host) == len(HOST_PATHS), "Unexpected host inventory")
     for item, (source, dest, encoding) in zip(host, HOST_PATHS):
@@ -124,7 +141,16 @@ def validate_lock(root, lock):
         pinned_digest(item["sha256"])
 
     cloud = lock["cloud"]
-    exact_keys(cloud, "repository revision candidate_version manifest payload payload_files", "Cloud")
+    exact_keys(cloud, "repository revision candidate_version manifest payload payload_files packager source_archive", "Cloud")
+    packager = cloud["packager"]
+    exact_keys(packager, "path bytes sha256", "Cloud packager")
+    require(packager["path"] == "scripts/package.py" and
+            positive_size(packager["bytes"]) == CLOUD_PACKAGER_BYTES and
+            pinned_digest(packager["sha256"]) == CLOUD_PACKAGER_SHA, "Changed Cloud packager identity")
+    archive = cloud["source_archive"]
+    exact_keys(archive, "bytes sha256", "Cloud snapshot")
+    require(positive_size(archive["bytes"]) == CLOUD_ARCHIVE_BYTES and
+            pinned_digest(archive["sha256"]) == CLOUD_ARCHIVE_SHA, "Changed Cloud snapshot identity")
     require(cloud["repository"] == "mengyouinging/prism-cloud-plugins" and
             cloud["revision"] == CLOUD_REVISION and
             cloud["candidate_version"] == "0.3.0-dev."+pins["PAYLOAD_SHA"][:16],
@@ -200,7 +226,7 @@ def verify(root, cloud_root, candidate_dir, node_path=None, lock=None):
         require(z.testzip() is None, "Candidate ZIP CRC failed")
     if node_path is None:
         return None
-    return len(read_pinned(node_path, lock["node"], exact=False))
+    return len(read_pinned(node_path, lock["node"]))
 
 
 def main():
