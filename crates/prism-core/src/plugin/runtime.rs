@@ -188,9 +188,6 @@ impl Drop for Grant {
 }
 
 #[cfg(windows)]
-pub(crate) use windows::LongSnapshot;
-
-#[cfg(windows)]
 mod windows {
     use super::*;
     use crate::plugin::long_supervision::Budget;
