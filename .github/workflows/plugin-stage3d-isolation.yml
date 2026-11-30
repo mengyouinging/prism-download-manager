@@ -22,6 +22,8 @@ on:
       - 'packaging/windows/plugin-runtime-lock.json'
       - 'scripts/plugin-runtime-lock.py'
       - 'scripts/plugin-runtime-lock-test.py'
+      - 'scripts/plugin-runtime-build.py'
+      - 'scripts/plugin-runtime-build-test.py'
       - 'crates/prism-core/src/plugin/dispatch.rs'
       - 'crates/prism-core/src/manager/mod.rs'
       - 'crates/prism-core/src/ipc_private_windows.rs'
@@ -133,20 +135,95 @@ jobs:
               throw "Long supervision policy test failed or did not run: $test"
             }
           }
+      - name: Stage 04B-04-03B build and independently verify locked runtime resources
+        id: runtime_resources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP ('prism-runtime-build-'+[guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $archive=Join-Path $root 'node-v24.22.3-win-x64.zip'
+          $first=Join-Path $root 'resources'
+          $second=Join-Path $root 'rebuild'
+          python scripts/plugin-runtime-build.py fetch-node --output $archive
+          if($LASTEXITCODE -ne 0){throw 'Pinned Node distribution acquisition failed'}
+          foreach($output in @($first,$second)){
+            $result=@(python scripts/plugin-runtime-build.py build --cloud-root cloud-stage3d --node-archive $archive --output $output 2>&1)
+            $exit=$LASTEXITCODE
+            $result | ForEach-Object { Write-Host $_ }
+            if($exit -ne 0 -or @($result | Where-Object { ([string]$_).Trim() -ceq 'PASS: built locked runtime resource tree' }).Count -ne 1 -or
+                @($result | Where-Object { ([string]$_).Trim() -ceq 'built_node_bytes=93944648' }).Count -ne 1){
+              throw 'Locked runtime build failed or did not run'
+            }
+          }
+          $result=@(python scripts/plugin-runtime-build.py verify --cloud-root cloud-stage3d --node-archive $archive --output $first 2>&1)
+          $exit=$LASTEXITCODE
+          $result | ForEach-Object { Write-Host $_ }
+          if($exit -ne 0 -or @($result | Where-Object { ([string]$_).Trim() -ceq 'PASS: verified locked runtime resource tree' }).Count -ne 1){
+            throw 'Independent runtime output verification failed'
+          }
+          $manifest=(Get-FileHash (Join-Path $first 'resource-manifest.json') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $repeat=(Get-FileHash (Join-Path $second 'resource-manifest.json') -Algorithm SHA256).Hash.ToLowerInvariant()
+          if($manifest -cne $repeat){throw 'Runtime resource build is not reproducible'}
+          # Real output negative checks. The first verified tree is untouched;
+          # only the disposable second is mutated.
+          $PSNativeCommandUseErrorActionPreference=$false
+          $rebuildNode=Join-Path $second 'host/node.exe'
+          $stream=[System.IO.File]::Open($rebuildNode,[System.IO.FileMode]::Open,[System.IO.FileAccess]::ReadWrite,[System.IO.FileShare]::None)
+          try {
+            $byte=$stream.ReadByte()
+            if($byte -lt 0){throw 'Missing staged Node bytes'}
+            $stream.Position=0
+            $stream.WriteByte([byte]($byte -bxor 1))
+          } finally { $stream.Dispose() }
+          $tampered=@(python scripts/plugin-runtime-build.py verify --cloud-root cloud-stage3d --node-archive $archive --output $second 2>&1)
+          $exit=$LASTEXITCODE
+          $tampered | ForEach-Object { Write-Host $_ }
+          if($exit -ne 1 -or -not ($tampered | Select-String -SimpleMatch 'Resource build rejected: Resource digest mismatch: node.exe') -or
+              ($tampered | Select-String -SimpleMatch 'PASS: verified locked runtime resource tree')){
+            throw 'Same-size real staged Node tamper was not rejected as required'
+          }
+          $stream=[System.IO.File]::Open($rebuildNode,[System.IO.FileMode]::Open,[System.IO.FileAccess]::Write,[System.IO.FileShare]::None)
+          try { $stream.SetLength(93944647) } finally { $stream.Dispose() }
+          # Start-Process is not used: Python returns a deliberate nonzero exit
+          # and the expected rejection reason must also be present.
+          $rejected=@(python scripts/plugin-runtime-build.py verify --cloud-root cloud-stage3d --node-archive $archive --output $second 2>&1)
+          $exit=$LASTEXITCODE
+          $rejected | ForEach-Object { Write-Host $_ }
+          if($exit -ne 1 -or -not ($rejected | Select-String -SimpleMatch 'Resource build rejected: Resource size mismatch: node.exe') -or
+              ($rejected | Select-String -SimpleMatch 'PASS: verified locked runtime resource tree')){
+            throw 'Truncated real staged Node was not rejected as required'
+          }
+          Remove-Item -LiteralPath $second -Recurse -Force
+          $tests=@(python scripts/plugin-runtime-build-test.py --cloud-root cloud-stage3d 2>&1)
+          $exit=$LASTEXITCODE
+          $tests | ForEach-Object { Write-Host $_ }
+          if($exit -ne 0 -or -not ($tests | Select-String -Pattern '^Ran 8 tests in ') -or
+              @($tests | Where-Object { ([string]$_).Trim() -ceq 'OK' }).Count -ne 1){
+            throw 'Runtime build negative checks failed or did not run'
+          }
+          Write-Host "stage_resource_manifest_sha256=$manifest"
+          $license=Get-Item -LiteralPath (Join-Path $first 'licenses/node/LICENSE')
+          Write-Host "node_license_bytes=$($license.Length)"
+          Write-Host "node_license_sha256=$((Get-FileHash $license.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"
+          Write-Host 'PASS: reproducible locked runtime resources, licenses and real Node tamper refusal'
+          "PRISM_BUILT_RUNTIME=$first" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "stage=$first" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "archive=$archive" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - name: Stage 04B-02 approved installation and installed lifecycle
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          $pin='86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6'
-          $node=Join-Path $env:RUNNER_TEMP 'prism-stage04b02-node.exe'
-          Invoke-WebRequest -Uri 'https://nodejs.org/dist/v24.22.3/win-x64/node.exe' -MaximumRedirection 0 -OutFile $node
-          if((Get-FileHash $node -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pin){throw 'Approved Node digest mismatch'}
+          # Use the actual verified staging tree for all existing native tests.
+          $node=Join-Path $env:PRISM_BUILT_RUNTIME 'host/node.exe'
+          $candidate=Join-Path $env:PRISM_BUILT_RUNTIME 'cloud'
           $env:PRISM_APPROVED_NODE=$node
-          $candidate=Join-Path $env:RUNNER_TEMP ('prism-stage04b02-candidate-'+[guid]::NewGuid().ToString())
-          python scripts/plugin-stage04b02-candidate.py cloud-stage3d $candidate
-          if($LASTEXITCODE -ne 0){throw 'Canonical approved cloud build failed'}
           $env:PRISM_APPROVED_MANIFEST=Join-Path $candidate 'manifest.json'
           $env:PRISM_APPROVED_PAYLOAD=Join-Path $candidate 'cloud-payload.zip'
+          # Retain the historical canonical-builder evidence independently.
+          $canonical=Join-Path $env:RUNNER_TEMP ('prism-stage04b02-candidate-'+[guid]::NewGuid().ToString())
+          python scripts/plugin-stage04b02-candidate.py cloud-stage3d $canonical
+          if($LASTEXITCODE -ne 0){throw 'Canonical approved cloud build failed'}
           # Stage 04B-04-03A: validate the locked inputs before native installation tests.
           $resources=@(python scripts/plugin-runtime-lock.py --cloud-root cloud-stage3d --candidate-dir $candidate --node $node 2>&1)
           $exit=$LASTEXITCODE
@@ -264,3 +341,21 @@ jobs:
           if($exit -ne 0 -or -not ($result | Select-String -SimpleMatch 'test result: ok. 1 passed; 0 failed') -or -not ($result | Select-String -SimpleMatch 'PASS: cancelled account mutation retains admission until blocking IO ends')){
             throw 'Account mutation cancellation test failed or did not run'
           }
+      - name: Reverify actual resource tree after native regression and before artifact upload
+        shell: pwsh
+        env:
+          PRISM_NODE_DISTRIBUTION: ${{ steps.runtime_resources.outputs.archive }}
+        run: |
+          $result=@(python scripts/plugin-runtime-build.py verify --cloud-root cloud-stage3d --node-archive $env:PRISM_NODE_DISTRIBUTION --output $env:PRISM_BUILT_RUNTIME 2>&1)
+          $exit=$LASTEXITCODE
+          $result | ForEach-Object { Write-Host $_ }
+          if($exit -ne 0 -or @($result | Where-Object { ([string]$_).Trim() -ceq 'PASS: verified locked runtime resource tree' }).Count -ne 1){
+            throw 'Final staged resources failed independent verification'
+          }
+      - name: Retain verified runtime resources (not an installer)
+        uses: actions/upload-artifact@v4
+        with:
+          name: prism-plugin-runtime-windows-x64-locked
+          path: ${{ steps.runtime_resources.outputs.stage }}
+          if-no-files-found: error
+          compression-level: 0
