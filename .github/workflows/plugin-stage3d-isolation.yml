@@ -19,6 +19,9 @@ on:
       - 'crates/prism-core/src/plugin/credentials.rs'
       - 'crates/prism-core/src/plugin/credentials/**'
       - 'scripts/plugin-stage04b02-candidate.py'
+      - 'packaging/windows/plugin-runtime-lock.json'
+      - 'scripts/plugin-runtime-lock.py'
+      - 'scripts/plugin-runtime-lock-test.py'
       - 'crates/prism-core/src/plugin/dispatch.rs'
       - 'crates/prism-core/src/manager/mod.rs'
       - 'crates/prism-core/src/ipc_private_windows.rs'
@@ -48,7 +51,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: mengyouinging/prism-cloud-plugins
-          ref: main
+          ref: 252529671c5464ddfdf546b4001173dc5d3b3ab6
           path: cloud-stage3d
           persist-credentials: false
       - name: Verify source identity
@@ -62,7 +65,9 @@ jobs:
             $actual=(Get-FileHash ("cloud-stage3d/"+$item.Key) -Algorithm SHA256).Hash.ToLowerInvariant()
             if($actual -ne $item.Value){throw "Unexpected cloud source: $($item.Key)"}
           }
-          Write-Host "cloud_revision=$((git -C cloud-stage3d rev-parse HEAD).Trim())"
+          $revision=(git -C cloud-stage3d rev-parse HEAD).Trim()
+          if($LASTEXITCODE -ne 0 -or $revision -cne '252529671c5464ddfdf546b4001173dc5d3b3ab6'){throw 'Unexpected Cloud checkout revision'}
+          Write-Host "cloud_revision=$revision"
       - name: Cloud tests and packaging
         working-directory: cloud-stage3d
         shell: pwsh
@@ -142,6 +147,20 @@ jobs:
           if($LASTEXITCODE -ne 0){throw 'Canonical approved cloud build failed'}
           $env:PRISM_APPROVED_MANIFEST=Join-Path $candidate 'manifest.json'
           $env:PRISM_APPROVED_PAYLOAD=Join-Path $candidate 'cloud-payload.zip'
+          # Stage 04B-04-03A: validate the locked inputs before native installation tests.
+          $resources=@(python scripts/plugin-runtime-lock.py --cloud-root cloud-stage3d --candidate-dir $candidate --node $node 2>&1)
+          $exit=$LASTEXITCODE
+          $resources | ForEach-Object { Write-Host $_ }
+          if($exit -ne 0 -or @($resources | Where-Object { ([string]$_).Trim() -ceq 'PASS: locked Windows x64 Node, host scripts and canonical Cloud resources' }).Count -ne 1){
+            throw 'Locked runtime resource inputs failed or did not run'
+          }
+          $lockTests=@(python scripts/plugin-runtime-lock-test.py --cloud-root cloud-stage3d --candidate-dir $candidate 2>&1)
+          $exit=$LASTEXITCODE
+          $lockTests | ForEach-Object { Write-Host $_ }
+          if($exit -ne 0 -or -not ($lockTests | Select-String -Pattern '^Ran 7 tests in ') -or
+              @($lockTests | Where-Object { ([string]$_).Trim() -ceq 'OK' }).Count -ne 1){
+            throw 'Runtime resource lock negative checks failed or did not run'
+          }
           cargo test --locked -p prism-core plugin::installation::tests -- --nocapture
           if($LASTEXITCODE -ne 0){throw 'Installation policy tests failed'}
           $archive=@(cargo test --locked -p prism-core --lib plugin::installation::tests::actual_approved_archive_structure -- --ignored --exact --nocapture 2>&1)
