@@ -103,7 +103,60 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Extension build failed' }
       - name: Build native messaging sidecar
         run: node scripts/build-sidecar.mjs --target $env:PRISM_TARGET
+      - name: Check out frozen Cloud runtime sources for feature bundling
+        if: matrix.lane == 'feature'
+        uses: actions/checkout@v5
+        with:
+          repository: mengyouinging/prism-cloud-plugins
+          ref: 252529671c5464ddfdf546b4001173dc5d3b3ab6
+          path: cloud-stage-bundle
+          persist-credentials: false
+      - name: Build and verify feature runtime resource staging
+        if: matrix.lane == 'feature'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $revision=(git -C cloud-stage-bundle rev-parse HEAD).Trim()
+          if($LASTEXITCODE -ne 0 -or $revision -cne '252529671c5464ddfdf546b4001173dc5d3b3ab6'){throw 'Unexpected Cloud checkout revision'}
+          Write-Host "bundle_cloud_revision=$revision"
+          $archive=Join-Path $env:RUNNER_TEMP ('prism-node-'+[guid]::NewGuid().ToString()+'.zip')
+          $stage=Join-Path $env:GITHUB_WORKSPACE 'target/prism-plugin-runtime-stage'
+          python -I -S scripts/plugin-runtime-build.py fetch-node --output $archive
+          if($LASTEXITCODE -ne 0){throw 'Locked Node distribution acquisition failed'}
+          $result=@(python -I -S scripts/plugin-runtime-build.py build --cloud-root cloud-stage-bundle --node-archive $archive --output $stage 2>&1)
+          $exit=$LASTEXITCODE
+          $result | ForEach-Object { Write-Host $_ }
+          foreach($marker in @('PASS: built locked runtime resource tree','built_node_bytes=93944648','resource_manifest_sha256=16223243189ba0472b7efb6660c0dd2b691de67b600bc3e4197dd9d7c66c576f')){
+            if($exit -ne 0 -or @($result | Where-Object { ([string]$_).Trim() -ceq $marker }).Count -ne 1){throw "Missing required build evidence: $marker"}
+          }
+          $result=@(python -I -S scripts/plugin-runtime-bundle.py preflight --stage $stage 2>&1)
+          $exit=$LASTEXITCODE
+          $result | ForEach-Object { Write-Host $_ }
+          if($exit -ne 0 -or @($result | Where-Object { ([string]$_).Trim() -ceq 'PASS: accepted resource tree and explicit feature bundle mapping' }).Count -ne 1){
+            throw 'Feature bundle preflight failed or did not run'
+          }
+          $tests=@(python -I -S scripts/plugin-runtime-bundle-test.py --stage $stage 2>&1)
+          $exit=$LASTEXITCODE
+          $tests | ForEach-Object { Write-Host $_ }
+          if($exit -ne 0 -or -not ($tests | Select-String -Pattern '^Ran 8 tests in ') -or
+             @($tests | Where-Object { ([string]$_).Trim() -ceq 'OK' }).Count -ne 1){
+            throw 'Feature bundle policy tests failed or did not run'
+          }
+          "PRISM_BUNDLE_NODE_DISTRIBUTION=$archive" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Package and inspect feature NSIS installer
+        if: matrix.lane == 'feature'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sevenzip=Join-Path $env:ProgramFiles '7-Zip/7z.exe'
+          if(-not (Test-Path -LiteralPath $sevenzip -PathType Leaf)){throw '7-Zip executable missing on Windows runner'}
+          $result=@(python -I -S scripts/plugin-runtime-bundle.py package --cloud-root cloud-stage-bundle --node-archive $env:PRISM_BUNDLE_NODE_DISTRIBUTION --sevenzip $sevenzip 2>&1)
+          $exit=$LASTEXITCODE
+          $result | ForEach-Object { Write-Host $_ }
+          foreach($marker in @('PASS: verified locked runtime resource tree','PASS: feature bundle preflight verified locked resources and explicit NSIS mapping','PASS: actual NSIS installer contains exactly eight locked runtime resources')){
+            if($exit -ne 0 -or @($result | Where-Object { ([string]$_).Trim() -ceq $marker }).Count -ne 1){throw "Missing required package evidence: $marker"}
+          }
+          if(@($result | Where-Object { ([string]$_).Trim().StartsWith('bundled_resource=') }).Count -ne 8){throw 'Expected eight verified NSIS resource records'}
       - name: Package Windows installer
+        if: matrix.lane == 'baseline'
         working-directory: app
         # Deliberately no official upstream signing secrets and no updater artifacts.
         run: |
@@ -119,6 +172,22 @@ jobs:
           $setup = @(Get-ChildItem $base -File -Filter '*_x64-setup.exe')
           if ($setup.Count -ne 1 -or $setup[0].Length -le 0) { throw 'Expected exactly one nonempty x64 NSIS installer' }
           Copy-Item $setup[0].FullName $dir.FullName
+          if ($env:LANE -eq 'feature') {
+            $evidencePath='target/prism-plugin-runtime-bundle-evidence.json'
+            if(-not (Test-Path -LiteralPath $evidencePath -PathType Leaf)){throw 'Missing verified installer receipt'}
+            $receipt=Get-Content -LiteralPath $evidencePath -Raw | ConvertFrom-Json
+            $copied=Get-Item -LiteralPath (Join-Path $dir.FullName $setup[0].Name)
+            $digest=(Get-FileHash -LiteralPath $copied.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            if($receipt.status -cne 'verified-nsis-payload-only' -or $receipt.runtime_ready -ne $false -or
+               $receipt.target -cne $env:PRISM_TARGET -or $receipt.resource_prefix -cne 'plugin-runtime/windows-x64/v1' -or
+               $receipt.resource_manifest_sha256 -cne '16223243189ba0472b7efb6660c0dd2b691de67b600bc3e4197dd9d7c66c576f' -or
+               @($receipt.files).Count -ne 8 -or $receipt.installer.name -cne $copied.Name -or
+               $receipt.installer.bytes -ne $copied.Length -or $receipt.installer.sha256 -cne $digest){
+              throw 'Collected installer does not match inspected artifact'
+            }
+            Copy-Item -LiteralPath $evidencePath -Destination (Join-Path $dir.FullName 'RUNTIME-BUNDLE-EVIDENCE.json')
+            Write-Host 'PASS: collected feature installer matches verified NSIS payload receipt'
+          }
           foreach ($browser in @('chromium', 'firefox')) {
             $extension = "extension/build/$browser"
             if (-not (Test-Path "$extension/manifest.json")) { throw "Missing $browser extension manifest" }
