@@ -1,0 +1,24 @@
+{
+  "bundle": {
+    "createUpdaterArtifacts": false,
+    "targets": [
+      "nsis"
+    ],
+    "resources": {
+      "../../extension/build/chromium/": "extension/chromium/",
+      "../../extension/build/firefox/": "extension/firefox/",
+      "../../packaging/linux/README-extension.txt": "extension/README.txt",
+      "../../target/prism-plugin-runtime-stage/cloud/cloud-payload.zip": "plugin-runtime/windows-x64/v1/cloud/cloud-payload.zip",
+      "../../target/prism-plugin-runtime-stage/cloud/manifest.json": "plugin-runtime/windows-x64/v1/cloud/manifest.json",
+      "../../target/prism-plugin-runtime-stage/host/node.exe": "plugin-runtime/windows-x64/v1/host/node.exe",
+      "../../target/prism-plugin-runtime-stage/host/plugin-broker.mjs": "plugin-runtime/windows-x64/v1/host/plugin-broker.mjs",
+      "../../target/prism-plugin-runtime-stage/host/plugin-sandbox-launch.ps1": "plugin-runtime/windows-x64/v1/host/plugin-sandbox-launch.ps1",
+      "../../target/prism-plugin-runtime-stage/licenses/cloud/LICENSE": "plugin-runtime/windows-x64/v1/licenses/cloud/LICENSE",
+      "../../target/prism-plugin-runtime-stage/licenses/node/LICENSE": "plugin-runtime/windows-x64/v1/licenses/node/LICENSE",
+      "../../target/prism-plugin-runtime-stage/resource-manifest.json": "plugin-runtime/windows-x64/v1/resource-manifest.json"
+    }
+  },
+  "build": {
+    "beforeBuildCommand": "python -I -S ../scripts/plugin-runtime-bundle.py preflight && npm run build"
+  }
+}
